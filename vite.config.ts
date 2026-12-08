@@ -5,6 +5,12 @@ import path from 'path';
 import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
+  import { defineConfig } from 'vite'
+
+export default defineConfig({
+  base: '/GoogmapEx/',
+  // keep any existing plugins or settings you already have below this line
+})
   return {
     plugins: [
       react(),
