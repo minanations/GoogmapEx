@@ -1,0 +1,8 @@
+{
+  "name": "HydroFlow 3D",
+  "description": "Play as fluid water, crystalline ice, and buoyant clouds across real-world 3D Google Maps terrain with aquifer wells, phase transformers, and live Genie 4 world streaming.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
