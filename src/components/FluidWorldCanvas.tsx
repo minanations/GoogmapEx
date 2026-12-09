@@ -421,7 +421,7 @@ export function FluidWorldCanvas({
     scene.add(remotePlayersGroup);
     const remoteMeshes = new Map<
       string,
-      { group: THREE.Group; labelSprite: THREE.Sprite; charType: string }
+      { group: THREE.Group; labelSprite: THREE.Sprite; charType: string; limbs: THREE.Object3D[] }
     >();
 
     const camera = new THREE.PerspectiveCamera(
@@ -640,6 +640,144 @@ export function FluidWorldCanvas({
         : sampleTreeCollidersPush(activeTreeColliders, px, py, pz, margin);
     const sampleObstaclesAt = (px: number, py: number, pz: number, margin: number) =>
       sampleBuildingsAt(px, py, pz, margin) || sampleTreesAt(px, py, pz, margin * 0.72);
+
+    const findClearSpawnPosition = (startX: number, startZ: number): { x: number; z: number } => {
+      let x = startX;
+      let z = startZ;
+      if (!sampleBuildingsAt(x, 0, z, 1.2)) {
+        return { x, z };
+      }
+      const angles = [0, Math.PI / 4, Math.PI / 2, (3 * Math.PI) / 4, Math.PI, (5 * Math.PI) / 4, (3 * Math.PI) / 2, (7 * Math.PI) / 4];
+      for (let r = 2; r <= 36; r += 3) {
+        for (const angle of angles) {
+          const nx = startX + Math.cos(angle) * r;
+          const nz = startZ + Math.sin(angle) * r;
+          if (!sampleBuildingsAt(nx, 0, nz, 1.0)) {
+            return { x: nx, z: nz };
+          }
+        }
+      }
+      return { x: startX, z: startZ + 4 };
+    };
+
+    const createRemoteCharacterModel = (character: string, name: string) => {
+      const g = new THREE.Group();
+      const limbs: THREE.Object3D[] = [];
+
+      const isMario = character === 'mario';
+      const isPizza = character === 'pizza';
+      const isPikmin = character === 'pikmin';
+      const isKnight = character === 'knight';
+      const isCartoon = character === 'cartoon';
+      const isPlane = character === 'plane';
+
+      if (isPlane) {
+        const bodyGeo = new THREE.ConeGeometry(0.35, 1.4, 8);
+        bodyGeo.rotateX(Math.PI * 0.5);
+        const body = new THREE.Mesh(bodyGeo, new THREE.MeshStandardMaterial({ color: '#f97316', roughness: 0.3 }));
+        body.position.y = 0.6;
+        g.add(body);
+
+        const wing = new THREE.Mesh(new THREE.BoxGeometry(2.2, 0.08, 0.5), new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.3 }));
+        wing.position.set(0, 0.6, 0);
+        g.add(wing);
+
+        const prop = new THREE.Mesh(new THREE.BoxGeometry(0.8, 0.12, 0.04), new THREE.MeshBasicMaterial({ color: '#1e293b' }));
+        prop.position.set(0, 0.6, 0.75);
+        g.add(prop);
+        limbs.push(prop);
+      } else {
+        const primaryCol = isMario ? '#dc2626' : isPizza ? '#f97316' : isPikmin ? '#facc15' : isKnight ? '#3b82f6' : isCartoon ? '#ec4899' : '#0ea5e9';
+
+        const torso = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.22, 0.7, 8), new THREE.MeshStandardMaterial({ color: primaryCol, roughness: 0.4 }));
+        torso.position.y = 0.85;
+        g.add(torso);
+
+        const head = new THREE.Mesh(new THREE.SphereGeometry(isPikmin ? 0.35 : 0.28, 12, 12), new THREE.MeshStandardMaterial({ color: isPikmin ? '#ffffff' : '#fde047', roughness: 0.2 }));
+        head.position.y = 1.42;
+        g.add(head);
+
+        if (isPikmin) {
+          const stalk = new THREE.Mesh(new THREE.CylinderGeometry(0.02, 0.02, 0.4, 6), new THREE.MeshBasicMaterial({ color: '#22c55e' }));
+          stalk.position.set(0, 1.8, 0);
+          g.add(stalk);
+          const bulb = new THREE.Mesh(new THREE.SphereGeometry(0.12, 8, 8), new THREE.MeshBasicMaterial({ color: '#ec4899' }));
+          bulb.position.set(0, 2.02, 0);
+          g.add(bulb);
+        } else if (isMario) {
+          const cap = new THREE.Mesh(new THREE.SphereGeometry(0.26, 10, 10, 0, Math.PI * 2, 0, Math.PI * 0.6), new THREE.MeshStandardMaterial({ color: '#dc2626' }));
+          cap.position.set(0, 1.58, 0);
+          g.add(cap);
+        } else if (isPizza) {
+          const hat = new THREE.Mesh(new THREE.CylinderGeometry(0.28, 0.32, 0.25, 8), new THREE.MeshStandardMaterial({ color: '#ffffff' }));
+          hat.position.set(0, 1.62, 0);
+          g.add(hat);
+        } else if (isKnight) {
+          const helm = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.42, 0.4), new THREE.MeshStandardMaterial({ color: '#94a3b8', metalness: 0.8, roughness: 0.2 }));
+          helm.position.set(0, 1.45, 0);
+          g.add(helm);
+        }
+
+        const armGeo = new THREE.CylinderGeometry(0.08, 0.07, 0.55, 6);
+        const armMat = new THREE.MeshStandardMaterial({ color: primaryCol, roughness: 0.5 });
+
+        const leftArmPivot = new THREE.Group();
+        leftArmPivot.position.set(-0.35, 1.12, 0);
+        const leftArm = new THREE.Mesh(armGeo, armMat);
+        leftArm.position.y = -0.25;
+        leftArmPivot.add(leftArm);
+        g.add(leftArmPivot);
+        limbs.push(leftArmPivot);
+
+        const rightArmPivot = new THREE.Group();
+        rightArmPivot.position.set(0.35, 1.12, 0);
+        const rightArm = new THREE.Mesh(armGeo, armMat);
+        rightArm.position.y = -0.25;
+        rightArmPivot.add(rightArm);
+        g.add(rightArmPivot);
+        limbs.push(rightArmPivot);
+
+        const legGeo = new THREE.CylinderGeometry(0.09, 0.08, 0.6, 6);
+        const legMat = new THREE.MeshStandardMaterial({ color: '#1e293b', roughness: 0.5 });
+
+        const leftLegPivot = new THREE.Group();
+        leftLegPivot.position.set(-0.16, 0.5, 0);
+        const leftLeg = new THREE.Mesh(legGeo, legMat);
+        leftLeg.position.y = -0.3;
+        leftLegPivot.add(leftLeg);
+        g.add(leftLegPivot);
+        limbs.push(leftLegPivot);
+
+        const rightLegPivot = new THREE.Group();
+        rightLegPivot.position.set(0.16, 0.5, 0);
+        const rightLeg = new THREE.Mesh(legGeo, legMat);
+        rightLeg.position.y = -0.3;
+        rightLegPivot.add(rightLeg);
+        g.add(rightLegPivot);
+        limbs.push(rightLegPivot);
+      }
+
+      const canvas = document.createElement('canvas');
+      canvas.width = 256;
+      canvas.height = 64;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+        ctx.fillRect(0, 0, 256, 64);
+        ctx.fillStyle = '#ffffff';
+        ctx.font = 'bold 22px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(`${name} [${character}]`, 128, 32);
+      }
+      const tex = new THREE.CanvasTexture(canvas);
+      const sprite = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, depthWrite: false }));
+      sprite.position.y = isPlane ? 1.6 : 2.3;
+      sprite.scale.set(2.4, 0.6, 1);
+      g.add(sprite);
+
+      return { group: g, labelSprite: sprite, limbs };
+    };
 
     const sampleRoadAt = (wx: number, wz: number) => {
       const gx = Math.round(wx / tileMeters);
@@ -1713,9 +1851,10 @@ export function FluidWorldCanvas({
 
     const startWell =
       nodesRef.current.find((n) => n.isStartingWell) || nodesRef.current[0];
+    const initialPos = findClearSpawnPosition(startWell ? startWell.x : 0, startWell ? startWell.z : 0);
     sph.spawnAtWell(
-      startWell ? startWell.x : 0,
-      startWell ? startWell.z : 0,
+      initialPos.x,
+      initialPos.z,
       getTerrainHeight,
       activePhaseRef.current,
     );
@@ -2366,31 +2505,34 @@ export function FluidWorldCanvas({
       hiResMeters = tileMeters / 4;
       sim.elevationGrid = null;
       sim.wideElevationGrid = null;
-      sph.moveTo(0, 0, getTerrainHeight, sim.phase);
-      if (sim.characterId === 'human') humanManager.spawnAround(0, 0, getTerrainHeight);
-      if (sim.characterId === 'cartoon') cartoonManager.spawnAt(0, 0, getTerrainHeight);
+      const clearPos = findClearSpawnPosition(0, 0);
+      const cx = clearPos.x;
+      const cz = clearPos.z;
+      sph.moveTo(cx, cz, getTerrainHeight, sim.phase);
+      if (sim.characterId === 'human') humanManager.spawnAround(cx, cz, getTerrainHeight);
+      if (sim.characterId === 'cartoon') cartoonManager.spawnAt(cx, cz, getTerrainHeight);
       if (sim.characterId === 'platformer') {
-        platformerManager.generateTerrainLevel(0, 0, getTerrainHeight, sampleBuildingsAt, isSoftwareGl);
+        platformerManager.generateTerrainLevel(cx, cz, getTerrainHeight, sampleBuildingsAt, isSoftwareGl);
       }
-      if (sim.characterId === 'pikmin') pikminManager.spawnExpedition(0, 0, getTerrainHeight);
-      if (sim.characterId === 'pizza') pizzaManager.spawnAt(0, 0, getTerrainHeight);
+      if (sim.characterId === 'pikmin') pikminManager.spawnExpedition(cx, cz, getTerrainHeight);
+      if (sim.characterId === 'pizza') pizzaManager.spawnAt(cx, cz, getTerrainHeight);
       if (sim.characterId === 'mario') {
         npcManager.releaseCapture();
-        marioManager.spawnAt(0, 0, getTerrainHeight);
+        marioManager.spawnAt(cx, cz, getTerrainHeight);
       }
-      if (sim.characterId === 'plane') planeManager.spawnAt(0, 0, getTerrainHeight);
-      if (sim.characterId === 'knight') knightManager.spawnAt(0, 0, getTerrainHeight, sampleBuildingsAt);
-      if (sim.characterId === 'mystery') mysteryBotManager.spawnAt(0, 0, getTerrainHeight);
-      updateStreamingTiles(0, 0, true);
+      if (sim.characterId === 'plane') planeManager.spawnAt(cx, cz, getTerrainHeight);
+      if (sim.characterId === 'knight') knightManager.spawnAt(cx, cz, getTerrainHeight, sampleBuildingsAt);
+      if (sim.characterId === 'mystery') mysteryBotManager.spawnAt(cx, cz, getTerrainHeight);
+      updateStreamingTiles(cx, cz, true);
       if (hiResMapEnabledRef.current) {
-        updateHiResLocalTiles(0, 0, true);
+        updateHiResLocalTiles(cx, cz, true);
       }
-      npcManager.scatterAround(0, 0, getTerrainHeight, sampleBuildingsAt, sampleTreesAt);
+      npcManager.scatterAround(cx, cz, getTerrainHeight, sampleBuildingsAt, sampleTreesAt);
       void loadElevationAt(newLat, newLng);
-      triggerRippleAt(0, 0);
+      triggerRippleAt(cx, cz);
       trailCount = 0;
       trailGeo.setDrawRange(0, 0);
-      lastTrailSample.set(0, getTerrainHeight(0, 0), 0);
+      lastTrailSample.set(cx, getTerrainHeight(cx, cz), cz);
       callbacksRef.current.onGlobalOriginShift(newLat, newLng);
       callbacksRef.current.onMoveNotification(reason);
     };
@@ -2508,8 +2650,9 @@ export function FluidWorldCanvas({
           callbacksRef.current.onPhaseChange('water', 'Closest Road Spawn');
           return;
         }
-        const wx = 0;
-        const wz = 0;
+        const clearPos = findClearSpawnPosition(0, 0);
+        const wx = clearPos.x;
+        const wz = clearPos.z;
         sph.spawnAtWell(wx, wz, getTerrainHeight, 'water');
         if (simRef.current.characterId === 'human') humanManager.spawnAround(wx, wz + 1.2, getTerrainHeight);
         if (simRef.current.characterId === 'cartoon') cartoonManager.spawnAt(wx, wz + 1.2, getTerrainHeight);
@@ -3434,88 +3577,30 @@ export function FluidWorldCanvas({
             rm.labelSprite.material.map?.dispose();
             rm.labelSprite.material.dispose();
           }
-          const g = new THREE.Group();
-          const isMario = p.character === 'mario';
-          const isPizza = p.character === 'pizza';
-          const isPikmin = p.character === 'pikmin';
-          const isKnight = p.character === 'knight';
-
-          const primaryCol = isMario ? '#dc2626' : isPizza ? '#f97316' : isPikmin ? '#facc15' : isKnight ? '#3b82f6' : '#0ea5e9';
-          const bodyGeo = new THREE.CapsuleGeometry(0.38, 0.9, 4, 8);
-          const bodyMat = new THREE.MeshStandardMaterial({
-            color: primaryCol,
-            roughness: 0.45,
-          });
-          const bodyMesh = new THREE.Mesh(bodyGeo, bodyMat);
-          bodyMesh.position.y = 0.85;
-          g.add(bodyMesh);
-
-          const headGeo = new THREE.SphereGeometry(isPikmin ? 0.38 : 0.3, 12, 12);
-          const headMat = new THREE.MeshStandardMaterial({
-            color: isPikmin ? '#ffffff' : '#fde047',
-            transparent: isPikmin,
-            opacity: isPikmin ? 0.75 : 1.0,
-            roughness: 0.2,
-          });
-          const headMesh = new THREE.Mesh(headGeo, headMat);
-          headMesh.position.y = isPikmin ? 1.5 : 1.45;
-          g.add(headMesh);
-
-          if (isPikmin) {
-            const stalkGeo = new THREE.CylinderGeometry(0.02, 0.02, 0.5, 6);
-            const stalkMat = new THREE.MeshBasicMaterial({ color: '#22c55e' });
-            const stalk = new THREE.Mesh(stalkGeo, stalkMat);
-            stalk.position.set(0, 1.85, 0);
-            g.add(stalk);
-            const bulbGeo = new THREE.SphereGeometry(0.12, 8, 8);
-            const bulbMat = new THREE.MeshBasicMaterial({ color: '#ec4899' });
-            const bulb = new THREE.Mesh(bulbGeo, bulbMat);
-            bulb.position.set(0, 2.1, 0);
-            g.add(bulb);
-          } else if (isMario) {
-            const capGeo = new THREE.SphereGeometry(0.25, 10, 10, 0, Math.PI * 2, 0, Math.PI * 0.6);
-            const capMat = new THREE.MeshStandardMaterial({ color: '#dc2626' });
-            const cap = new THREE.Mesh(capGeo, capMat);
-            cap.position.set(0, 1.6, 0);
-            g.add(cap);
-          } else if (isPizza) {
-            const hatGeo = new THREE.CylinderGeometry(0.28, 0.32, 0.3, 8);
-            const hatMat = new THREE.MeshStandardMaterial({ color: '#ffffff' });
-            const hat = new THREE.Mesh(hatGeo, hatMat);
-            hat.position.set(0, 1.68, 0);
-            g.add(hat);
-          }
-
-          const canvas = document.createElement('canvas');
-          canvas.width = 256;
-          canvas.height = 64;
-          const ctx = canvas.getContext('2d');
-          if (ctx) {
-            ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
-            ctx.fillRect(0, 0, 256, 64);
-            ctx.fillStyle = '#ffffff';
-            ctx.font = 'bold 22px sans-serif';
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(`${p.name} [${p.character}]`, 128, 32);
-          }
-          const tex = new THREE.CanvasTexture(canvas);
-          const spriteMat = new THREE.SpriteMaterial({
-            map: tex,
-            depthWrite: false,
-          });
-          const sprite = new THREE.Sprite(spriteMat);
-          sprite.position.y = 2.4;
-          sprite.scale.set(2.4, 0.6, 1);
-          g.add(sprite);
-
-          remotePlayersGroup.add(g);
-          rm = { group: g, labelSprite: sprite, charType: p.character };
+          const built = createRemoteCharacterModel(p.character, p.name);
+          remotePlayersGroup.add(built.group);
+          rm = { group: built.group, labelSprite: built.labelSprite, charType: p.character, limbs: built.limbs };
           remoteMeshes.set(p.id, rm);
         }
-        const localPos = latLngToLocal(sim.originLat, sim.originLng, p.lat, p.lng);
-        rm.group.position.set(localPos.x, p.y, localPos.z);
-        rm.group.rotation.y = p.rotY;
+        if (rm) {
+          const localPos = latLngToLocal(sim.originLat, sim.originLng, p.lat, p.lng);
+          rm.group.position.set(localPos.x, p.y, localPos.z);
+          rm.group.rotation.y = p.rotY;
+
+          if (rm.limbs && rm.limbs.length > 0) {
+            const isMoving = p.anim === 'moving';
+            const t = elapsedSec * 12;
+            if (rm.limbs.length === 1) {
+              rm.limbs[0].rotation.z += dt * 25;
+            } else if (rm.limbs.length === 4) {
+              const swing = isMoving ? Math.sin(t) * 0.6 : 0;
+              rm.limbs[0].rotation.x = swing;
+              rm.limbs[1].rotation.x = -swing;
+              rm.limbs[2].rotation.x = -swing;
+              rm.limbs[3].rotation.x = swing;
+            }
+          }
+        }
       }
 
       for (const [id, rm] of remoteMeshes.entries()) {
