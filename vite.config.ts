@@ -5,7 +5,7 @@ import path from 'path';
 import {defineConfig} from 'vite';
 export default defineConfig(() => {
   return {
-    base: './',
+    base: './GoogmapEX',
     plugins: [
       react(),
       tailwindcss(),
