@@ -15,6 +15,64 @@ export interface AnimatedFixtureRef {
  * - Phase Stations: Flush IN-GROUND octagonal transformer chambers set directly into
  *   the terrain (water rolls smoothly right into them to choose Water / Ice / Cloud).
  */
+function createStoneMasonryTexture(
+  baseHex: string,
+  mortarHex: string,
+  rows = 6,
+): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 128;
+  c.height = 128;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = mortarHex;
+  ctx.fillRect(0, 0, 128, 128);
+  const rh = 128 / rows;
+  const cols = 4;
+  const cw = 128 / cols;
+  for (let r = 0; r < rows; r++) {
+    const off = (r % 2) * (cw * 0.5);
+    for (let col = -1; col <= cols; col++) {
+      const bx = col * cw + off + 2;
+      const by = r * rh + 2;
+      const shade = ((Math.sin(r * 13.7 + col * 29.3) * 43758.5) % 1 + 1) % 1;
+      ctx.fillStyle = baseHex;
+      ctx.fillRect(bx, by, cw - 4, rh - 4);
+      ctx.fillStyle = shade > 0.5 ? 'rgba(255,255,255,0.08)' : 'rgba(0,0,0,0.12)';
+      ctx.fillRect(bx, by, cw - 4, rh - 4);
+    }
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+function createBrushedMetalTexture(baseHex: string): THREE.CanvasTexture {
+  const c = document.createElement('canvas');
+  c.width = 128;
+  c.height = 128;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = baseHex;
+  ctx.fillRect(0, 0, 128, 128);
+  for (let y = 0; y < 128; y += 2) {
+    const alpha = (Math.sin(y * 1.7) * 0.5 + 0.5) * 0.09;
+    ctx.fillStyle = `rgba(255,255,255,${alpha.toFixed(3)})`;
+    ctx.fillRect(0, y, 128, 1);
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+}
+
+const SHARED_MASONRY_TEX = createStoneMasonryTexture('#64748b', '#334155', 5);
+const SHARED_SLATE_TEX = createStoneMasonryTexture('#334155', '#1e293b', 4);
+const SHARED_STEEL_TEX = createBrushedMetalTexture('#cbd5e1');
+
 export function buildCompositeFixtures(
   nodes: WorldNode[],
   targetGroup: THREE.Group,
@@ -29,12 +87,14 @@ export function buildCompositeFixtures(
   const animated: AnimatedFixtureRef[] = [];
 
   const masonryMat = new THREE.MeshStandardMaterial({
-    color: '#475569',
+    map: SHARED_MASONRY_TEX,
+    color: '#cbd5e1',
     roughness: 0.88,
     metalness: 0.08,
   });
   const slateBaseMat = new THREE.MeshStandardMaterial({
-    color: '#1e293b',
+    map: SHARED_SLATE_TEX,
+    color: '#94a3b8',
     roughness: 0.72,
     metalness: 0.35,
   });
@@ -44,11 +104,13 @@ export function buildCompositeFixtures(
     metalness: 0.65,
   });
   const brassMat = new THREE.MeshStandardMaterial({
+    map: SHARED_STEEL_TEX,
     color: '#d4a359',
     roughness: 0.28,
     metalness: 0.85,
   });
   const brushedSteelMat = new THREE.MeshStandardMaterial({
+    map: SHARED_STEEL_TEX,
     color: '#94a3b8',
     roughness: 0.32,
     metalness: 0.82,

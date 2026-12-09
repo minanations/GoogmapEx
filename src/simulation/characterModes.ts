@@ -1,5 +1,7 @@
 import * as THREE from 'three';
+import type { TileScrambleCompass } from '../types/world';
 import type { BuildingConstraintSampler, TerrainHeightSampler } from './sphFluid';
+import { soundFX } from './soundEffects';
 import {
   disposeObject3DTree,
   type LoadedCustomModel,
@@ -47,8 +49,27 @@ export interface ModeStateSummary {
   totalShipParts?: number;
   platformCoins?: number;
   platformTotalCoins?: number;
+  platformStreak?: number;
   platformLevelActive?: boolean;
   platformGoalReached?: boolean;
+  pizzaMachTier?: number;
+  pizzaWallClimbing?: boolean;
+  pizzaDrifting?: boolean;
+  knightTilesHopped?: number;
+  knightCombo?: number;
+  knightCoins?: number;
+  knightCompass?: TileScrambleCompass;
+  npcKnockouts?: number;
+  marioJumpCombo?: number;
+  marioCapturedNpc?: boolean;
+  marioCappyOut?: boolean;
+  planeAirspeed?: number;
+  planeThrottle?: number;
+  planeAltitudeAgl?: number;
+  planePitchDeg?: number;
+  planeRollDeg?: number;
+  planeGrounded?: boolean;
+  planeStalling?: boolean;
 }
 
 function clampSafeMoveWithObstacles(
@@ -99,27 +120,34 @@ function clampSafeMoveWithObstacles(
 
 export { HumanAndCarsManager, CityNpcManager } from './realisticHumanAndCars';
 export { CartoonHeroManager } from './cartoonHero';
+export { PizzaHeroManager } from './pizzaHero';
+export { TileHopperManager, type ScrambleKey } from './tileHopperHero';
+export { MarioHeroManager } from './marioHero';
+export { PlaneHeroManager } from './planeHero';
 
 // ============================================================================
-// 2. PLATFORM HERO + TERRAIN-CONFINED PLATFORMER LEVEL GENERATOR
+// 2. INFINITE ANIMATED PLATFORM HERO + STREAMING TERRAIN COURSE GENERATOR
 // ============================================================================
 interface LevelPlatform {
+  index: number;
   x: number;
   y: number;
   z: number;
   halfW: number;
   halfD: number;
-  topThickness: number;
   isMoving: boolean;
   baseX: number;
   baseZ: number;
   moveAmpX: number;
   moveSpeed: number;
   isBounce: boolean;
+  visited: boolean;
   mesh: THREE.Group;
+  disposePad: () => void;
 }
 
 interface LevelCoin {
+  padIndex: number;
   x: number;
   y: number;
   z: number;
@@ -127,19 +155,195 @@ interface LevelCoin {
   mesh: THREE.Mesh;
 }
 
+export interface PlatformHeroRig {
+  root: THREE.Group;
+  bodyGroup: THREE.Group;
+  headGroup: THREE.Group;
+  capeMesh: THREE.Mesh;
+  leftArmPivot: THREE.Group;
+  rightArmPivot: THREE.Group;
+  leftLegPivot: THREE.Group;
+  rightLegPivot: THREE.Group;
+}
+
+export function buildPlatformHeroRig(
+  isSoftwareGl: boolean,
+  disposables: Array<{ dispose: () => void }>,
+): PlatformHeroRig {
+  const track = <T extends { dispose: () => void }>(d: T): T => {
+    disposables.push(d);
+    return d;
+  };
+
+  const root = new THREE.Group();
+  const bodyGroup = new THREE.Group();
+  root.add(bodyGroup);
+
+  const suitMat = track(
+    new THREE.MeshStandardMaterial({
+      color: '#7c3aed',
+      roughness: 0.36,
+      metalness: 0.22,
+    }),
+  );
+  const trimMat = track(
+    new THREE.MeshStandardMaterial({
+      color: '#f8fafc',
+      roughness: 0.35,
+    }),
+  );
+  const visorMat = track(
+    new THREE.MeshStandardMaterial({
+      color: '#38bdf8',
+      emissive: '#0284c7',
+      emissiveIntensity: 0.72,
+      roughness: 0.12,
+      metalness: 0.75,
+    }),
+  );
+  const capeMat = track(
+    new THREE.MeshStandardMaterial({
+      color: '#f43f5e',
+      roughness: 0.55,
+      side: THREE.DoubleSide,
+    }),
+  );
+  const boostMat = track(
+    new THREE.MeshStandardMaterial({
+      color: '#22d3ee',
+      emissive: '#06b6d4',
+      emissiveIntensity: 0.7,
+      roughness: 0.25,
+    }),
+  );
+
+  // Chest & belt
+  const torsoGeo = track(new THREE.CapsuleGeometry(0.17, 0.28, 6, 12));
+  const torso = new THREE.Mesh(torsoGeo, suitMat);
+  torso.position.y = 0.64;
+  torso.castShadow = !isSoftwareGl;
+  bodyGroup.add(torso);
+
+  const beltGeo = track(new THREE.CylinderGeometry(0.18, 0.18, 0.08, 12));
+  const belt = new THREE.Mesh(beltGeo, trimMat);
+  belt.position.y = 0.48;
+  bodyGroup.add(belt);
+
+  // Helmeted Head + Glowing Visor + Fin Crest
+  const headGroup = new THREE.Group();
+  headGroup.position.set(0, 1.04, 0);
+  const headGeo = track(new THREE.SphereGeometry(0.2, 14, 12));
+  const head = new THREE.Mesh(headGeo, trimMat);
+  head.castShadow = !isSoftwareGl;
+  const visorGeo = track(new THREE.BoxGeometry(0.28, 0.11, 0.14));
+  const visor = new THREE.Mesh(visorGeo, visorMat);
+  visor.position.set(0, 0.01, 0.14);
+  const earGeo = track(new THREE.BoxGeometry(0.05, 0.13, 0.12));
+  const earL = new THREE.Mesh(earGeo, suitMat);
+  earL.position.set(-0.2, 0.02, 0);
+  const earR = new THREE.Mesh(earGeo, suitMat);
+  earR.position.set(0.2, 0.02, 0);
+  const crestGeo = track(new THREE.BoxGeometry(0.05, 0.11, 0.22));
+  const crest = new THREE.Mesh(crestGeo, visorMat);
+  crest.position.set(0, 0.21, -0.02);
+  headGroup.add(head, visor, earL, earR, crest);
+  bodyGroup.add(headGroup);
+
+  // Articulated Arms
+  const armGeo = track(new THREE.CapsuleGeometry(0.055, 0.22, 5, 8));
+  const gloveGeo = track(new THREE.SphereGeometry(0.075, 10, 8));
+  const leftArmPivot = new THREE.Group();
+  leftArmPivot.position.set(-0.23, 0.78, 0);
+  const lArm = new THREE.Mesh(armGeo, suitMat);
+  lArm.position.y = -0.14;
+  const lGlove = new THREE.Mesh(gloveGeo, trimMat);
+  lGlove.position.y = -0.29;
+  leftArmPivot.add(lArm, lGlove);
+  bodyGroup.add(leftArmPivot);
+
+  const rightArmPivot = new THREE.Group();
+  rightArmPivot.position.set(0.23, 0.78, 0);
+  const rArm = new THREE.Mesh(armGeo, suitMat);
+  rArm.position.y = -0.14;
+  const rGlove = new THREE.Mesh(gloveGeo, trimMat);
+  rGlove.position.y = -0.29;
+  rightArmPivot.add(rArm, rGlove);
+  bodyGroup.add(rightArmPivot);
+
+  // Articulated Legs + Thruster Boots
+  const legGeo = track(new THREE.CapsuleGeometry(0.064, 0.22, 5, 8));
+  const bootGeo = track(new THREE.BoxGeometry(0.13, 0.12, 0.22));
+  const soleGeo = track(new THREE.BoxGeometry(0.14, 0.035, 0.23));
+
+  const leftLegPivot = new THREE.Group();
+  leftLegPivot.position.set(-0.1, 0.42, 0);
+  const lLeg = new THREE.Mesh(legGeo, suitMat);
+  lLeg.position.y = -0.16;
+  const lBoot = new THREE.Mesh(bootGeo, trimMat);
+  lBoot.position.set(0, -0.34, 0.04);
+  const lSole = new THREE.Mesh(soleGeo, boostMat);
+  lSole.position.set(0, -0.4, 0.04);
+  leftLegPivot.add(lLeg, lBoot, lSole);
+  bodyGroup.add(leftLegPivot);
+
+  const rightLegPivot = new THREE.Group();
+  rightLegPivot.position.set(0.1, 0.42, 0);
+  const rLeg = new THREE.Mesh(legGeo, suitMat);
+  rLeg.position.y = -0.16;
+  const rBoot = new THREE.Mesh(bootGeo, trimMat);
+  rBoot.position.set(0, -0.34, 0.04);
+  const rSole = new THREE.Mesh(soleGeo, boostMat);
+  rSole.position.set(0, -0.4, 0.04);
+  rightLegPivot.add(rLeg, rBoot, rSole);
+  bodyGroup.add(rightLegPivot);
+
+  // Flowing Hero Cape
+  const capeGeo = track(new THREE.PlaneGeometry(0.38, 0.58));
+  capeGeo.translate(0, -0.27, 0);
+  const capeMesh = new THREE.Mesh(capeGeo, capeMat);
+  capeMesh.position.set(0, 0.85, -0.17);
+  capeMesh.rotation.x = 0.28;
+  bodyGroup.add(capeMesh);
+
+  return {
+    root,
+    bodyGroup,
+    headGroup,
+    capeMesh,
+    leftArmPivot,
+    rightArmPivot,
+    leftLegPivot,
+    rightLegPivot,
+  };
+}
+
 export class PlatformerManager {
   public readonly root = new THREE.Group();
-  private readonly heroGroup = new THREE.Group();
-  private readonly capeMesh: THREE.Mesh;
+  private readonly rig: PlatformHeroRig;
   private readonly shadowRing: THREE.Mesh;
   private readonly levelGroup = new THREE.Group();
 
   private platforms: LevelPlatform[] = [];
   private coins: LevelCoin[] = [];
-  private goalGroup: THREE.Group | null = null;
-  private goalPos = new THREE.Vector3();
-  private goalReached = false;
   private collectedCoins = 0;
+  private platformsCleared = 0;
+
+  // Infinite generation frontier cursor
+  private nextPadIndex = 0;
+  private frontierX = 0;
+  private frontierZ = 0;
+  private frontierHeading = 0.25;
+  private frontierTopY = 0;
+  private lastIsSoftwareGl = false;
+
+  // Shared materials reused across streamed infinite pads
+  private readonly deckMat: THREE.MeshStandardMaterial;
+  private readonly trimMat: THREE.MeshStandardMaterial;
+  private readonly bounceMat: THREE.MeshStandardMaterial;
+  private readonly milestoneMat: THREE.MeshStandardMaterial;
+  private readonly pillarMat: THREE.MeshStandardMaterial;
+  private readonly coinMat: THREE.MeshStandardMaterial;
+  private readonly coinGeo: THREE.CylinderGeometry;
 
   public x = 0;
   public y = 0;
@@ -153,37 +357,23 @@ export class PlatformerManager {
   private jumpsRemaining = 2;
   private dashTimer = 0;
   private spinFlip = 0;
+  private animPhase = 0;
+  private stepAccum = 0;
+  private squashY = 1;
+  private squashVel = 0;
 
   private readonly disposables: Array<{ dispose: () => void }> = [];
-  private readonly levelDisposables: Array<{ dispose: () => void }> = [];
 
   constructor(isSoftwareGl: boolean) {
+    this.lastIsSoftwareGl = isSoftwareGl;
     this.root.add(this.levelGroup);
 
-    const suitMat = new THREE.MeshStandardMaterial({
-      color: '#7c3aed',
-      roughness: 0.42,
-      metalness: 0.15,
-    });
-    const visorMat = new THREE.MeshStandardMaterial({
-      color: '#38bdf8',
-      emissive: '#0284c7',
-      emissiveIntensity: 0.55,
-      roughness: 0.12,
-      metalness: 0.8,
-    });
-    const whiteMat = new THREE.MeshStandardMaterial({ color: '#f8fafc', roughness: 0.4 });
-    const capeMat = new THREE.MeshStandardMaterial({
-      color: '#f43f5e',
-      roughness: 0.6,
-      side: THREE.DoubleSide,
-    });
     const shadowGeo = new THREE.CircleGeometry(0.36, 18);
     shadowGeo.rotateX(-Math.PI / 2);
     const shadowMat = new THREE.MeshBasicMaterial({
       color: '#000000',
       transparent: true,
-      opacity: 0.36,
+      opacity: 0.34,
       depthWrite: false,
       polygonOffset: true,
       polygonOffsetFactor: -3,
@@ -192,62 +382,212 @@ export class PlatformerManager {
     this.shadowRing = new THREE.Mesh(shadowGeo, shadowMat);
     this.shadowRing.renderOrder = 2;
     this.root.add(this.shadowRing);
+    this.disposables.push(shadowGeo, shadowMat);
 
-    const torsoGeo = new THREE.CapsuleGeometry(0.2, 0.36, 6, 12);
-    const torso = new THREE.Mesh(torsoGeo, suitMat);
-    torso.position.y = 0.62;
-    torso.castShadow = !isSoftwareGl;
+    this.rig = buildPlatformHeroRig(isSoftwareGl, this.disposables);
+    this.root.add(this.rig.root);
 
-    const headGeo = new THREE.SphereGeometry(0.21, 14, 12);
-    const head = new THREE.Mesh(headGeo, whiteMat);
-    head.position.y = 1.06;
-
-    const visorGeo = new THREE.BoxGeometry(0.28, 0.11, 0.14);
-    const visor = new THREE.Mesh(visorGeo, visorMat);
-    visor.position.set(0, 1.06, 0.14);
-
-    const shoeGeo = new THREE.BoxGeometry(0.14, 0.14, 0.24);
-    const shoeL = new THREE.Mesh(shoeGeo, whiteMat);
-    shoeL.position.set(-0.11, 0.08, 0.03);
-    const shoeR = new THREE.Mesh(shoeGeo, whiteMat);
-    shoeR.position.set(0.11, 0.08, 0.03);
-
-    const capeGeo = new THREE.PlaneGeometry(0.36, 0.56);
-    capeGeo.translate(0, -0.26, 0);
-    this.capeMesh = new THREE.Mesh(capeGeo, capeMat);
-    this.capeMesh.position.set(0, 0.88, -0.18);
-    this.capeMesh.rotation.x = 0.28;
-
-    this.heroGroup.add(torso, head, visor, shoeL, shoeR, this.capeMesh);
-    this.root.add(this.heroGroup);
+    this.deckMat = new THREE.MeshStandardMaterial({
+      color: '#1e293b',
+      roughness: 0.48,
+      metalness: 0.25,
+    });
+    this.trimMat = new THREE.MeshStandardMaterial({
+      color: '#a855f7',
+      emissive: '#6b21a8',
+      emissiveIntensity: 0.35,
+      roughness: 0.3,
+    });
+    this.bounceMat = new THREE.MeshStandardMaterial({
+      color: '#22d3ee',
+      emissive: '#0891b2',
+      emissiveIntensity: 0.65,
+      roughness: 0.2,
+    });
+    this.milestoneMat = new THREE.MeshStandardMaterial({
+      color: '#10b981',
+      emissive: '#059669',
+      emissiveIntensity: 0.45,
+      roughness: 0.25,
+    });
+    this.pillarMat = new THREE.MeshStandardMaterial({
+      color: '#475569',
+      roughness: 0.8,
+      metalness: 0.2,
+    });
+    this.coinMat = new THREE.MeshStandardMaterial({
+      color: '#facc15',
+      emissive: '#ca8a04',
+      emissiveIntensity: 0.5,
+      roughness: 0.2,
+      metalness: 0.85,
+    });
+    this.coinGeo = new THREE.CylinderGeometry(0.32, 0.32, 0.08, 16);
+    this.coinGeo.rotateX(Math.PI / 2);
 
     this.disposables.push(
-      suitMat,
-      visorMat,
-      whiteMat,
-      capeMat,
-      shadowGeo,
-      shadowMat,
-      torsoGeo,
-      headGeo,
-      visorGeo,
-      shoeGeo,
-      capeGeo,
+      this.deckMat,
+      this.trimMat,
+      this.bounceMat,
+      this.milestoneMat,
+      this.pillarMat,
+      this.coinMat,
+      this.coinGeo,
     );
     this.root.visible = false;
   }
 
   public clearLevel() {
-    while (this.levelGroup.children.length > 0) {
-      this.levelGroup.remove(this.levelGroup.children[0]);
+    for (const p of this.platforms) {
+      this.levelGroup.remove(p.mesh);
+      p.disposePad();
     }
-    for (const d of this.levelDisposables) d.dispose();
-    this.levelDisposables.length = 0;
+    for (const c of this.coins) {
+      this.levelGroup.remove(c.mesh);
+    }
     this.platforms = [];
     this.coins = [];
-    this.goalGroup = null;
     this.collectedCoins = 0;
-    this.goalReached = false;
+    this.platformsCleared = 0;
+    this.nextPadIndex = 0;
+  }
+
+  private extendCourseAhead(
+    batchCount: number,
+    getTerrainHeight: TerrainHeightSampler,
+    sampleBuildings: BuildingConstraintSampler,
+    isSoftwareGl: boolean,
+  ) {
+    for (let k = 0; k < batchCount; k++) {
+      const i = this.nextPadIndex++;
+      let stepX = this.frontierX + Math.sin(this.frontierHeading) * 4.2;
+      let stepZ = this.frontierZ + Math.cos(this.frontierHeading) * 4.2;
+
+      if (i > 0) {
+        const stepDist = 3.8 + ((i * 7) % 4) * 0.38;
+        for (let attempt = 0; attempt < 8; attempt++) {
+          const tryAng =
+            this.frontierHeading +
+            (attempt === 0 ? 0 : (attempt % 2 === 0 ? 1 : -1) * attempt * 0.38);
+          const tx = this.frontierX + Math.sin(tryAng) * stepDist;
+          const tz = this.frontierZ + Math.cos(tryAng) * stepDist;
+          const gy = getTerrainHeight(tx, tz);
+          if (!sampleBuildings(tx, gy + 1.0, tz, 1.45)) {
+            stepX = tx;
+            stepZ = tz;
+            this.frontierHeading = tryAng + Math.sin(i * 0.87) * 0.42;
+            break;
+          }
+        }
+      } else {
+        stepX = this.frontierX;
+        stepZ = this.frontierZ;
+      }
+
+      const groundY = getTerrainHeight(stepX, stepZ);
+      const isMilestone = i > 0 && i % 12 === 0;
+      const isBounce = !isMilestone && i > 1 && i % 5 === 3;
+      const isMoving = !isMilestone && !isBounce && i > 2 && i % 6 === 5;
+      const jumpGain = i % 5 === 4 ? 2.25 : 0.78;
+      const padTopY =
+        i === 0
+          ? groundY + 0.45
+          : Math.max(groundY + 0.7, Math.min(groundY + 6.8, this.frontierTopY + jumpGain));
+      const w = isMilestone ? 3.4 : isBounce ? 2.15 : Math.max(1.9, 2.55 - Math.min(0.45, i * 0.008));
+      const d = w;
+
+      const padGroup = new THREE.Group();
+      const topGeo = new THREE.BoxGeometry(w, 0.34, d);
+      const topMesh = new THREE.Mesh(
+        topGeo,
+        isBounce ? this.bounceMat : isMilestone ? this.milestoneMat : this.deckMat,
+      );
+      topMesh.position.y = -0.17;
+      topMesh.castShadow = !isSoftwareGl;
+      topMesh.receiveShadow = !isSoftwareGl;
+
+      const rimGeo = new THREE.BoxGeometry(w + 0.14, 0.1, d + 0.14);
+      const rimMesh = new THREE.Mesh(
+        rimGeo,
+        isBounce ? this.bounceMat : isMilestone ? this.milestoneMat : this.trimMat,
+      );
+      rimMesh.position.y = -0.05;
+
+      const pillarH = Math.max(0.6, padTopY - groundY + 0.6);
+      const pillarGeo = new THREE.CylinderGeometry(0.24, 0.34, pillarH, 8);
+      const pillar = new THREE.Mesh(pillarGeo, this.pillarMat);
+      pillar.position.y = -0.25 - pillarH * 0.5;
+      padGroup.add(topMesh, rimMesh, pillar);
+
+      const extraGeos: THREE.BufferGeometry[] = [topGeo, rimGeo, pillarGeo];
+      if (isMilestone) {
+        const poleGeo = new THREE.CylinderGeometry(0.055, 0.07, 2.6, 8);
+        const pole = new THREE.Mesh(poleGeo, this.pillarMat);
+        pole.position.set(0, 1.3, 0);
+        const flagGeo = new THREE.BoxGeometry(0.95, 0.55, 0.05);
+        const flag = new THREE.Mesh(flagGeo, this.milestoneMat);
+        flag.position.set(0.48, 2.25, 0);
+        padGroup.add(pole, flag);
+        extraGeos.push(poleGeo, flagGeo);
+      }
+
+      padGroup.position.set(stepX, padTopY, stepZ);
+      this.levelGroup.add(padGroup);
+
+      this.platforms.push({
+        index: i,
+        x: stepX,
+        y: padTopY,
+        z: stepZ,
+        halfW: w * 0.5,
+        halfD: d * 0.5,
+        isMoving,
+        baseX: stepX,
+        baseZ: stepZ,
+        moveAmpX: isMoving ? 1.85 : 0,
+        moveSpeed: 1.55 + (i % 4) * 0.3,
+        isBounce,
+        visited: i === 0,
+        mesh: padGroup,
+        disposePad: () => {
+          for (const g of extraGeos) g.dispose();
+        },
+      });
+
+      if (i > 0) {
+        const coinMesh = new THREE.Mesh(this.coinGeo, this.coinMat);
+        coinMesh.position.set(stepX, padTopY + 0.95, stepZ);
+        this.levelGroup.add(coinMesh);
+        this.coins.push({
+          padIndex: i,
+          x: stepX,
+          y: padTopY + 0.95,
+          z: stepZ,
+          collected: false,
+          mesh: coinMesh,
+        });
+      }
+
+      this.frontierX = stepX;
+      this.frontierZ = stepZ;
+      this.frontierTopY = padTopY;
+    }
+  }
+
+  private trimBehind(minKeepIndex: number) {
+    while (this.platforms.length > 0 && this.platforms[0].index < minKeepIndex) {
+      const old = this.platforms.shift();
+      if (old) {
+        this.levelGroup.remove(old.mesh);
+        old.disposePad();
+      }
+    }
+    while (this.coins.length > 0 && this.coins[0].padIndex < minKeepIndex) {
+      const oldC = this.coins.shift();
+      if (oldC) {
+        this.levelGroup.remove(oldC.mesh);
+      }
+    }
   }
 
   public generateTerrainLevel(
@@ -258,167 +598,23 @@ export class PlatformerManager {
     isSoftwareGl: boolean,
   ) {
     this.clearLevel();
+    this.lastIsSoftwareGl = isSoftwareGl;
+    this.frontierX = anchorX;
+    this.frontierZ = anchorZ;
+    this.frontierHeading = 0.25;
+    this.frontierTopY = getTerrainHeight(anchorX, anchorZ) + 0.45;
 
-    const deckMat = new THREE.MeshStandardMaterial({
-      color: '#1e293b',
-      roughness: 0.48,
-      metalness: 0.25,
-    });
-    const trimMat = new THREE.MeshStandardMaterial({
-      color: '#a855f7',
-      emissive: '#6b21a8',
-      emissiveIntensity: 0.35,
-      roughness: 0.3,
-    });
-    const bounceMat = new THREE.MeshStandardMaterial({
-      color: '#22d3ee',
-      emissive: '#0891b2',
-      emissiveIntensity: 0.65,
-      roughness: 0.2,
-    });
-    const pillarMat = new THREE.MeshStandardMaterial({
-      color: '#475569',
-      roughness: 0.8,
-      metalness: 0.2,
-    });
-    const coinMat = new THREE.MeshStandardMaterial({
-      color: '#facc15',
-      emissive: '#ca8a04',
-      emissiveIntensity: 0.45,
-      roughness: 0.2,
-      metalness: 0.85,
-    });
-    const coinGeo = new THREE.CylinderGeometry(0.32, 0.32, 0.08, 16);
-    coinGeo.rotateX(Math.PI / 2);
+    this.extendCourseAhead(18, getTerrainHeight, sampleBuildings, isSoftwareGl);
 
-    this.levelDisposables.push(deckMat, trimMat, bounceMat, pillarMat, coinMat, coinGeo);
-
-    // Build 14 terrain-conforming platforms weaving smoothly around nearby hills while avoiding building footprints
-    let curX = anchorX;
-    let curZ = anchorZ;
-    let heading = 0.25;
-    let prevTopY = getTerrainHeight(curX, curZ) + 0.55;
-
-    const totalPads = 14;
-    for (let i = 0; i < totalPads; i++) {
-      // Pick next step outside any building collider and within local terrain ridge
-      let stepX = curX + Math.sin(heading) * 4.4;
-      let stepZ = curZ + Math.cos(heading) * 4.4;
-      for (let attempt = 0; attempt < 6; attempt++) {
-        const tryAng = heading + (attempt === 0 ? 0 : (attempt % 2 === 0 ? 1 : -1) * attempt * 0.42);
-        const tx = curX + Math.sin(tryAng) * 4.4;
-        const tz = curZ + Math.cos(tryAng) * 4.4;
-        const gy = getTerrainHeight(tx, tz);
-        if (!sampleBuildings(tx, gy + 1.0, tz, 1.4)) {
-          stepX = tx;
-          stepZ = tz;
-          heading = tryAng + Math.sin(i * 1.15) * 0.35;
-          break;
-        }
-      }
-
-      const groundY = getTerrainHeight(stepX, stepZ);
-      const isBounce = i === 3 || i === 8;
-      const isMoving = !isBounce && (i === 5 || i === 10);
-      const jumpGain = i === 4 || i === 9 ? 2.4 : 0.85;
-      const padTopY = Math.max(groundY + 0.7, Math.min(groundY + 5.2, prevTopY + jumpGain));
-      const w = i === totalPads - 1 ? 3.2 : isBounce ? 2.1 : 2.5;
-      const d = i === totalPads - 1 ? 3.2 : isBounce ? 2.1 : 2.5;
-
-      const padGroup = new THREE.Group();
-      const topGeo = new THREE.BoxGeometry(w, 0.34, d);
-      const topMesh = new THREE.Mesh(topGeo, isBounce ? bounceMat : deckMat);
-      topMesh.position.y = -0.17;
-      topMesh.castShadow = !isSoftwareGl;
-      topMesh.receiveShadow = !isSoftwareGl;
-
-      const rimGeo = new THREE.BoxGeometry(w + 0.14, 0.1, d + 0.14);
-      const rimMesh = new THREE.Mesh(rimGeo, isBounce ? bounceMat : trimMat);
-      rimMesh.position.y = -0.05;
-
-      const pillarH = Math.max(0.6, padTopY - groundY + 0.5);
-      const pillarGeo = new THREE.CylinderGeometry(0.24, 0.34, pillarH, 8);
-      const pillar = new THREE.Mesh(pillarGeo, pillarMat);
-      pillar.position.y = -0.25 - pillarH * 0.5;
-
-      padGroup.add(topMesh, rimMesh, pillar);
-      padGroup.position.set(stepX, padTopY, stepZ);
-      this.levelGroup.add(padGroup);
-      this.levelDisposables.push(topGeo, rimGeo, pillarGeo);
-
-      this.platforms.push({
-        x: stepX,
-        y: padTopY,
-        z: stepZ,
-        halfW: w * 0.5,
-        halfD: d * 0.5,
-        topThickness: 0.4,
-        isMoving,
-        baseX: stepX,
-        baseZ: stepZ,
-        moveAmpX: isMoving ? 1.8 : 0,
-        moveSpeed: 1.6 + (i % 3) * 0.35,
-        isBounce,
-        mesh: padGroup,
-      });
-
-      if (i > 0 && i < totalPads - 1) {
-        const coinMesh = new THREE.Mesh(coinGeo, coinMat);
-        coinMesh.position.set(stepX, padTopY + 0.95, stepZ);
-        this.levelGroup.add(coinMesh);
-        this.coins.push({
-          x: stepX,
-          y: padTopY + 0.95,
-          z: stepZ,
-          collected: false,
-          mesh: coinMesh,
-        });
-      }
-
-      curX = stepX;
-      curZ = stepZ;
-      prevTopY = padTopY;
-    }
-
-    // Summit Goal Flag on final terrain-anchored pad
-    const goalGroup = new THREE.Group();
-    const poleGeo = new THREE.CylinderGeometry(0.06, 0.08, 3.2, 10);
-    const poleMat = new THREE.MeshStandardMaterial({
-      color: '#e2e8f0',
-      roughness: 0.25,
-      metalness: 0.8,
-    });
-    const pole = new THREE.Mesh(poleGeo, poleMat);
-    pole.position.y = 1.6;
-    const flagGeo = new THREE.BoxGeometry(1.1, 0.65, 0.06);
-    const flagMat = new THREE.MeshStandardMaterial({
-      color: '#10b981',
-      emissive: '#059669',
-      emissiveIntensity: 0.5,
-    });
-    const flag = new THREE.Mesh(flagGeo, flagMat);
-    flag.position.set(0.55, 2.75, 0);
-    const finialGeo = new THREE.SphereGeometry(0.16, 12, 10);
-    const finial = new THREE.Mesh(finialGeo, coinMat);
-    finial.position.y = 3.25;
-    goalGroup.add(pole, flag, finial);
-    goalGroup.position.set(curX, prevTopY, curZ);
-    this.levelGroup.add(goalGroup);
-    this.levelDisposables.push(poleGeo, poleMat, flagGeo, flagMat, finialGeo);
-
-    this.goalGroup = goalGroup;
-    this.goalPos.set(curX, prevTopY, curZ);
-    this.goalReached = false;
-    this.collectedCoins = 0;
-
-    // Place hero right at start pad
     this.x = anchorX;
     this.z = anchorZ;
-    this.y = getTerrainHeight(anchorX, anchorZ) + 0.2;
+    this.y = getTerrainHeight(anchorX, anchorZ) + 0.6;
     this.vx = 0;
     this.vy = 0;
     this.vz = 0;
     this.jumpsRemaining = 2;
+    this.squashY = 1;
+    this.squashVel = 0;
   }
 
   public spawnAt(
@@ -447,53 +643,69 @@ export class PlatformerManager {
 
   public jumpOrDoubleJump() {
     if (this.grounded || this.coyoteTimer > 0) {
-      this.vy = 8.4;
+      this.vy = 8.9;
       this.grounded = false;
       this.coyoteTimer = 0;
       this.jumpsRemaining = 1;
+      this.squashY = 1.32;
+      soundFX.playJump('platformer');
       return;
     }
     if (this.jumpsRemaining > 0) {
-      this.vy = 7.9;
+      this.vy = 8.4;
       this.jumpsRemaining--;
       this.spinFlip = Math.PI * 2;
+      this.squashY = 1.28;
+      soundFX.playJump('platformer');
     }
   }
 
   public airDash(cameraYaw: number) {
     if (this.dashTimer > 0) return;
-    this.dashTimer = 0.5;
-    const fx = -Math.sin(cameraYaw);
-    const fz = -Math.cos(cameraYaw);
-    this.vx = fx * 15.0;
-    this.vz = fz * 15.0;
-    this.vy = Math.max(this.vy, 2.2);
+    this.dashTimer = 0.46;
+    const fx = Math.sin(this.yaw);
+    const fz = Math.cos(this.yaw);
+    const useFwd = Math.hypot(this.vx, this.vz) > 0.4;
+    const dx = useFwd ? fx : -Math.sin(cameraYaw);
+    const dz = useFwd ? fz : -Math.cos(cameraYaw);
+    this.vx = dx * 15.8;
+    this.vz = dz * 15.8;
+    this.vy = Math.max(this.vy, 2.4);
+    this.squashY = 0.78;
+    soundFX.playAction('dash');
   }
 
   public step(ctx: ModeUpdateContext): ModeStateSummary {
     const { dt, elapsedSec, getTerrainHeight, sampleBuildings, sampleTrees, onNotify } =
       ctx;
 
+    // Stream infinite new platforms ahead and cull far-behind platforms cleanly
+    const distToFrontier = Math.hypot(this.x - this.frontierX, this.z - this.frontierZ);
+    if (this.platforms.length > 0 && distToFrontier < 34) {
+      this.extendCourseAhead(10, getTerrainHeight, sampleBuildings, this.lastIsSoftwareGl);
+      this.trimBehind(this.nextPadIndex - 44);
+    }
+
     // Animate moving platforms & spinning coins
     for (let i = 0; i < this.platforms.length; i++) {
       const p = this.platforms[i];
       if (p.isMoving) {
-        p.x = p.baseX + Math.sin(elapsedSec * p.moveSpeed + i) * p.moveAmpX;
+        p.x = p.baseX + Math.sin(elapsedSec * p.moveSpeed + p.index) * p.moveAmpX;
         p.mesh.position.x = p.x;
       }
     }
     for (const c of this.coins) {
       if (!c.collected) {
-        c.mesh.rotation.y += dt * 3.2;
-        c.mesh.position.y = c.y + Math.sin(elapsedSec * 4.0 + c.x) * 0.14;
+        c.mesh.rotation.y += dt * 3.4;
+        c.mesh.position.y = c.y + Math.sin(elapsedSec * 4.2 + c.x) * 0.14;
       }
     }
 
     this.dashTimer = Math.max(0, this.dashTimer - dt);
-    const runSpeed = 8.6;
-    if (this.dashTimer < 0.25) {
-      this.vx = THREE.MathUtils.lerp(this.vx, ctx.wishX * runSpeed, Math.min(1, dt * 11));
-      this.vz = THREE.MathUtils.lerp(this.vz, ctx.wishZ * runSpeed, Math.min(1, dt * 11));
+    const runSpeed = 9.0;
+    if (this.dashTimer < 0.22) {
+      this.vx = THREE.MathUtils.lerp(this.vx, ctx.wishX * runSpeed, Math.min(1, dt * 12));
+      this.vz = THREE.MathUtils.lerp(this.vz, ctx.wishZ * runSpeed, Math.min(1, dt * 12));
     }
     this.vy -= 22.0 * dt;
 
@@ -517,27 +729,39 @@ export class PlatformerManager {
 
     for (const p of this.platforms) {
       if (
-        Math.abs(this.x - p.x) <= p.halfW + 0.22 &&
-        Math.abs(this.z - p.z) <= p.halfD + 0.22
+        Math.abs(this.x - p.x) <= p.halfW + 0.24 &&
+        Math.abs(this.z - p.z) <= p.halfD + 0.24
       ) {
-        if (prevY >= p.y - 0.35 && this.y <= p.y + 0.08 && this.vy <= 0) {
+        if (prevY >= p.y - 0.35 && this.y <= p.y + 0.1 && this.vy <= 0) {
           floorY = Math.max(floorY, p.y);
+          if (!p.visited) {
+            p.visited = true;
+            this.platformsCleared++;
+            if (p.index > 0 && p.index % 12 === 0) {
+              onNotify(`Milestone Platform ${p.index}! Course keeps going infinitely!`);
+            }
+          }
           if (p.isBounce) landedBounce = true;
         }
       }
     }
 
     if (this.y <= floorY) {
+      if (!this.grounded && this.vy < -6) {
+        this.squashY = 0.68;
+      }
       this.y = floorY;
       if (landedBounce) {
-        this.vy = 13.8;
+        this.vy = 14.2;
         this.grounded = false;
         this.jumpsRemaining = 1;
         this.spinFlip = Math.PI * 2;
+        this.squashY = 1.38;
+        soundFX.playAction('pad');
       } else {
         this.vy = 0;
         this.grounded = true;
-        this.coyoteTimer = 0.15;
+        this.coyoteTimer = 0.16;
         this.jumpsRemaining = 2;
       }
     } else {
@@ -549,27 +773,13 @@ export class PlatformerManager {
     for (const c of this.coins) {
       if (!c.collected) {
         const d = Math.hypot(this.x - c.x, this.y + 0.65 - c.y, this.z - c.z);
-        if (d < 1.15) {
+        if (d < 1.2) {
           c.collected = true;
           c.mesh.visible = false;
           this.collectedCoins++;
-          onNotify(`Star Coin ${this.collectedCoins} / ${this.coins.length}!`);
+          soundFX.playAction('coin');
+          onNotify(`Star Coin #${this.collectedCoins}!`);
         }
-      }
-    }
-
-    // Goal Flag reach check
-    if (this.goalGroup && !this.goalReached) {
-      const dg = Math.hypot(
-        this.x - this.goalPos.x,
-        this.y - this.goalPos.y,
-        this.z - this.goalPos.z,
-      );
-      if (dg < 1.75) {
-        this.goalReached = true;
-        onNotify(
-          `Course Complete! Collected ${this.collectedCoins}/${this.coins.length} Coins! Press G for a new course.`,
-        );
       }
     }
 
@@ -579,13 +789,56 @@ export class PlatformerManager {
       let diff = targetYaw - this.yaw;
       while (diff > Math.PI) diff -= Math.PI * 2;
       while (diff < -Math.PI) diff += Math.PI * 2;
-      this.yaw += diff * Math.min(1, dt * 13);
+      this.yaw += diff * Math.min(1, dt * 14);
     }
 
-    this.spinFlip = Math.max(0, this.spinFlip - dt * 14);
-    this.heroGroup.position.set(this.x, this.y, this.z);
-    this.heroGroup.rotation.set(this.spinFlip, this.yaw, 0);
-    this.capeMesh.rotation.x = 0.28 + Math.min(0.85, horizSpeed * 0.09) + Math.sin(elapsedSec * 9) * 0.08;
+    // Squash & stretch spring + articulated hero limbs animation
+    const springF = (1 - this.squashY) * 140 - this.squashVel * 16;
+    this.squashVel += springF * dt;
+    this.squashY = THREE.MathUtils.clamp(this.squashY + this.squashVel * dt, 0.58, 1.42);
+    const invXZ = 1 / Math.sqrt(Math.max(0.5, this.squashY));
+
+    this.spinFlip = Math.max(0, this.spinFlip - dt * 13);
+    this.animPhase += dt * (3.5 + horizSpeed * 1.45);
+
+    this.rig.root.position.set(this.x, this.y, this.z);
+    this.rig.root.rotation.set(this.spinFlip, this.yaw, 0);
+    this.rig.bodyGroup.scale.set(invXZ, this.squashY, invXZ);
+    this.rig.bodyGroup.rotation.x = this.dashTimer > 0.1 ? 0.55 : Math.min(0.24, horizSpeed * 0.025);
+
+    if (this.dashTimer > 0.1) {
+      this.rig.leftArmPivot.rotation.set(1.1, 0, -0.3);
+      this.rig.rightArmPivot.rotation.set(1.1, 0, 0.3);
+      this.rig.leftLegPivot.rotation.x = 0.65;
+      this.rig.rightLegPivot.rotation.x = 0.35;
+    } else if (!this.grounded) {
+      this.rig.leftArmPivot.rotation.set(-2.1, 0, -0.35);
+      this.rig.rightArmPivot.rotation.set(-2.1, 0, 0.35);
+      this.rig.leftLegPivot.rotation.x = -0.65;
+      this.rig.rightLegPivot.rotation.x = 0.45;
+    } else if (horizSpeed > 0.25) {
+      const swing = Math.sin(this.animPhase) * Math.min(1.05, 0.35 + horizSpeed * 0.085);
+      this.rig.leftLegPivot.rotation.x = swing;
+      this.rig.rightLegPivot.rotation.x = -swing;
+      this.rig.leftArmPivot.rotation.set(-swing * 0.9, 0, -0.14);
+      this.rig.rightArmPivot.rotation.set(swing * 0.9, 0, 0.14);
+      this.rig.bodyGroup.position.y = Math.abs(Math.sin(this.animPhase)) * 0.06;
+      this.stepAccum += horizSpeed * dt;
+      if (this.stepAccum >= 2.05) {
+        this.stepAccum = 0;
+        soundFX.playFootstep('platformer', 1.0);
+      }
+    } else {
+      const breathe = Math.sin(elapsedSec * 3.0) * 0.03;
+      this.rig.bodyGroup.position.y = 0;
+      this.rig.leftLegPivot.rotation.x = 0;
+      this.rig.rightLegPivot.rotation.x = 0;
+      this.rig.leftArmPivot.rotation.set(breathe, 0, -0.16);
+      this.rig.rightArmPivot.rotation.set(-breathe, 0, 0.16);
+    }
+
+    this.rig.capeMesh.rotation.x =
+      0.26 + Math.min(0.95, horizSpeed * 0.09) + Math.sin(elapsedSec * 9.5) * 0.09;
 
     this.shadowRing.position.set(this.x, floorY + 0.055, this.z);
     const heightGap = Math.max(0, this.y - floorY);
@@ -599,9 +852,10 @@ export class PlatformerManager {
       vz: this.vz,
       speed: horizSpeed,
       platformCoins: this.collectedCoins,
-      platformTotalCoins: this.coins.length,
+      platformTotalCoins: this.collectedCoins + this.coins.filter((c) => !c.collected).length,
+      platformStreak: this.platformsCleared,
       platformLevelActive: this.platforms.length > 0,
-      platformGoalReached: this.goalReached,
+      platformGoalReached: false,
     };
   }
 
@@ -671,15 +925,426 @@ const PIKMIN_HEX: Record<PikminColor, string> = {
   blue: '#3b82f6',
 };
 
+export function buildAccuratePikminModel(
+  color: PikminColor,
+  topStage: 'leaf' | 'bud' | 'flower',
+  disposables: Array<{ dispose: () => void }>,
+): THREE.Group {
+  const track = <T extends { dispose: () => void }>(d: T): T => {
+    disposables.push(d);
+    return d;
+  };
+
+  const g = new THREE.Group();
+  const bodyHex =
+    color === 'red' ? '#ef4444' : color === 'yellow' ? '#facc15' : '#3b82f6';
+  const bodyMat = track(new THREE.MeshStandardMaterial({ color: bodyHex, roughness: 0.44 }));
+  const stemMat = track(new THREE.MeshStandardMaterial({ color: '#84cc16', roughness: 0.52 }));
+  const scleraMat = track(new THREE.MeshBasicMaterial({ color: '#ffffff' }));
+  const pupilMat = track(new THREE.MeshBasicMaterial({ color: '#09090b' }));
+  const mouthMat = track(new THREE.MeshBasicMaterial({ color: '#0f172a' }));
+  const flowerMat = track(new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.35 }));
+  const pollenMat = track(new THREE.MeshStandardMaterial({ color: '#facc15', roughness: 0.4 }));
+
+  // Slender pear-shaped Pikmin torso (narrow neck, gently flared belly)
+  const torsoGeo = track(new THREE.CylinderGeometry(0.052, 0.088, 0.22, 10));
+  const torso = new THREE.Mesh(torsoGeo, bodyMat);
+  torso.position.y = 0.2;
+  g.add(torso);
+
+  // Cute stubby skinny legs & feet
+  const legGeo = track(new THREE.CylinderGeometry(0.017, 0.015, 0.11, 6));
+  const footGeo = track(new THREE.SphereGeometry(0.025, 6, 6));
+  footGeo.scale(0.95, 0.55, 1.45);
+  for (const side of [-1, 1]) {
+    const leg = new THREE.Mesh(legGeo, bodyMat);
+    leg.position.set(side * 0.036, 0.06, 0);
+    const foot = new THREE.Mesh(footGeo, bodyMat);
+    foot.position.set(side * 0.038, 0.015, 0.018);
+    g.add(leg, foot);
+  }
+
+  // Skinny outward arms with little round hands
+  const armGeo = track(new THREE.CylinderGeometry(0.014, 0.012, 0.13, 6));
+  const handGeo = track(new THREE.SphereGeometry(0.02, 6, 6));
+  for (const side of [-1, 1]) {
+    const arm = new THREE.Mesh(armGeo, bodyMat);
+    arm.position.set(side * 0.09, 0.23, 0.01);
+    arm.rotation.z = side * 0.65;
+    const hand = new THREE.Mesh(handGeo, bodyMat);
+    hand.position.set(side * 0.135, 0.18, 0.02);
+    g.add(arm, hand);
+  }
+
+  // Prominent large bulbous Pikmin head
+  const headGeo = track(new THREE.SphereGeometry(0.115, 14, 12));
+  const head = new THREE.Mesh(headGeo, bodyMat);
+  head.position.y = 0.36;
+  head.scale.set(1.0, 0.96, 1.04);
+  g.add(head);
+
+  // Iconic large bulbous white sclera eyes + crisp dark pupils
+  const eyeGeo = track(new THREE.SphereGeometry(0.032, 8, 8));
+  const pupGeo = track(new THREE.SphereGeometry(0.017, 6, 6));
+  for (const side of [-1, 1]) {
+    const eye = new THREE.Mesh(eyeGeo, scleraMat);
+    eye.position.set(side * 0.048, 0.375, 0.095);
+    eye.scale.set(0.92, 1.08, 0.72);
+    const pup = new THREE.Mesh(pupGeo, pupilMat);
+    pup.position.set(0, 0, 0.024);
+    eye.add(pup);
+    g.add(eye);
+  }
+
+  // Species-authentic signature anatomy:
+  if (color === 'red') {
+    // Red Pikmin: distinct long pointed cone nose
+    const noseGeo = track(new THREE.ConeGeometry(0.028, 0.095, 8));
+    noseGeo.rotateX(Math.PI / 2);
+    const nose = new THREE.Mesh(noseGeo, bodyMat);
+    nose.position.set(0, 0.345, 0.142);
+    g.add(nose);
+  } else if (color === 'yellow') {
+    // Yellow Pikmin: wide flared leaf-shaped ear lobes on both sides of head
+    const earGeo = track(new THREE.ConeGeometry(0.048, 0.13, 6));
+    earGeo.scale(0.45, 1.0, 0.95);
+    for (const side of [-1, 1]) {
+      const ear = new THREE.Mesh(earGeo, bodyMat);
+      ear.position.set(side * 0.125, 0.385, -0.005);
+      ear.rotation.z = -side * 1.15;
+      ear.rotation.y = side * 0.25;
+      g.add(ear);
+    }
+  } else {
+    // Blue Pikmin: iconic open oval mouth/gill opening on lower face
+    const mouthRingGeo = track(new THREE.TorusGeometry(0.024, 0.007, 6, 12));
+    const mouthInnerGeo = track(new THREE.CircleGeometry(0.021, 10));
+    const mouthRing = new THREE.Mesh(mouthRingGeo, bodyMat);
+    mouthRing.position.set(0, 0.325, 0.112);
+    mouthRing.scale.set(1.25, 0.75, 1);
+    const mouthInner = new THREE.Mesh(mouthInnerGeo, mouthMat);
+    mouthInner.position.set(0, 0.325, 0.114);
+    mouthInner.scale.set(1.2, 0.72, 1);
+    g.add(mouthRing, mouthInner);
+  }
+
+  // Curved arched green sprout stem rising from crown
+  const stem1Geo = track(new THREE.CylinderGeometry(0.011, 0.016, 0.12, 6));
+  const stem1 = new THREE.Mesh(stem1Geo, stemMat);
+  stem1.position.set(0, 0.51, -0.01);
+  stem1.rotation.x = -0.22;
+  const stem2Geo = track(new THREE.CylinderGeometry(0.009, 0.011, 0.11, 6));
+  const stem2 = new THREE.Mesh(stem2Geo, stemMat);
+  stem2.position.set(0, 0.6, -0.045);
+  stem2.rotation.x = -0.78;
+  g.add(stem1, stem2);
+
+  // Leaf / Bud / 5-Petal White Blossom at tip
+  if (topStage === 'leaf') {
+    const bladeShape = new THREE.Shape();
+    bladeShape.moveTo(0, 0);
+    bladeShape.quadraticCurveTo(0.06, 0.04, 0, 0.13);
+    bladeShape.quadraticCurveTo(-0.06, 0.04, 0, 0);
+    const leafGeo = track(new THREE.ShapeGeometry(bladeShape, 8));
+    const leafMatDouble = track(
+      new THREE.MeshStandardMaterial({
+        color: '#22c55e',
+        roughness: 0.45,
+        side: THREE.DoubleSide,
+      }),
+    );
+    const leaf = new THREE.Mesh(leafGeo, leafMatDouble);
+    leaf.position.set(0, 0.635, -0.08);
+    leaf.rotation.x = -1.15;
+    g.add(leaf);
+  } else if (topStage === 'bud') {
+    const budGeo = track(new THREE.SphereGeometry(0.036, 8, 8));
+    budGeo.scale(0.85, 1.35, 0.85);
+    const bud = new THREE.Mesh(budGeo, flowerMat);
+    bud.position.set(0, 0.64, -0.085);
+    g.add(bud);
+  } else {
+    const flowerGroup = new THREE.Group();
+    flowerGroup.position.set(0, 0.64, -0.085);
+    flowerGroup.rotation.x = -0.65;
+    const petalGeo = track(new THREE.SphereGeometry(0.028, 7, 6));
+    petalGeo.scale(0.85, 0.35, 1.35);
+    for (let p = 0; p < 5; p++) {
+      const a = (p * Math.PI * 2) / 5;
+      const pet = new THREE.Mesh(petalGeo, flowerMat);
+      pet.position.set(Math.sin(a) * 0.036, 0, Math.cos(a) * 0.036);
+      pet.rotation.y = a;
+      flowerGroup.add(pet);
+    }
+    const centerGeo = track(new THREE.SphereGeometry(0.022, 7, 7));
+    const center = new THREE.Mesh(centerGeo, pollenMat);
+    flowerGroup.add(center);
+    g.add(flowerGroup);
+  }
+
+  return g;
+}
+
+export interface OlimarRig {
+  root: THREE.Group;
+  bodyGroup: THREE.Group;
+  leftArmPivot: THREE.Group;
+  rightArmPivot: THREE.Group;
+  leftLegPivot: THREE.Group;
+  rightLegPivot: THREE.Group;
+}
+
+export function buildOlimarRig(
+  isSoftwareGl: boolean,
+  disposables: Array<{ dispose: () => void }>,
+): OlimarRig {
+  const track = <T extends { dispose: () => void }>(d: T): T => {
+    disposables.push(d);
+    return d;
+  };
+
+  const root = new THREE.Group();
+  const bodyGroup = new THREE.Group();
+  root.add(bodyGroup);
+
+  const creamSuitMat = track(new THREE.MeshStandardMaterial({ color: '#f3f2c9', roughness: 0.48 }));
+  const skinMat = track(new THREE.MeshStandardMaterial({ color: '#fbd1b0', roughness: 0.56 }));
+  const noseMat = track(new THREE.MeshStandardMaterial({ color: '#f7a583', roughness: 0.48 }));
+  const hairMat = track(new THREE.MeshStandardMaterial({ color: '#7c5338', roughness: 0.72 }));
+  const gloveRedMat = track(new THREE.MeshStandardMaterial({ color: '#ea580c', roughness: 0.42 }));
+  const darkCuffMat = track(new THREE.MeshStandardMaterial({ color: '#27272a', roughness: 0.55 }));
+  const packRedMat = track(new THREE.MeshStandardMaterial({ color: '#dc2626', roughness: 0.4 }));
+  const yellowTankMat = track(new THREE.MeshStandardMaterial({ color: '#facc15', roughness: 0.35 }));
+  const blueBtnMat = track(new THREE.MeshStandardMaterial({ color: '#2563eb', roughness: 0.3 }));
+  const redBtnMat = track(new THREE.MeshStandardMaterial({ color: '#dc2626', roughness: 0.3 }));
+  const silverMat = track(new THREE.MeshStandardMaterial({ color: '#cbd5e1', roughness: 0.25, metalness: 0.72 }));
+  const lineEyeMat = track(new THREE.MeshBasicMaterial({ color: '#1e1b18' }));
+  const glassMat = track(
+    new THREE.MeshPhysicalMaterial({
+      color: '#e0f2fe',
+      roughness: 0.08,
+      metalness: 0.05,
+      transparent: true,
+      opacity: 0.34,
+      depthWrite: false,
+    }),
+  );
+  const antGlowMat = track(
+    new THREE.MeshStandardMaterial({
+      color: '#f472b6',
+      emissive: '#ec4899',
+      emissiveIntensity: 1.1,
+      roughness: 0.2,
+    }),
+  );
+
+  // Stocky cream astronaut torso
+  const torsoGeo = track(new THREE.CapsuleGeometry(0.19, 0.24, 6, 12));
+  const torso = new THREE.Mesh(torsoGeo, creamSuitMat);
+  torso.position.y = 0.44;
+  torso.castShadow = !isSoftwareGl;
+  bodyGroup.add(torso);
+
+  // Two signature blue & red chest buttons
+  const btnGeo = track(new THREE.SphereGeometry(0.032, 8, 8));
+  const blueBtn = new THREE.Mesh(btnGeo, blueBtnMat);
+  blueBtn.position.set(0.05, 0.51, 0.185);
+  const redBtn = new THREE.Mesh(btnGeo, redBtnMat);
+  redBtn.position.set(0.05, 0.42, 0.188);
+  bodyGroup.add(blueBtn, redBtn);
+
+  // Silver collar ring & silver whistle
+  const collarGeo = track(new THREE.TorusGeometry(0.18, 0.035, 8, 16));
+  collarGeo.rotateX(Math.PI / 2);
+  const collar = new THREE.Mesh(collarGeo, silverMat);
+  collar.position.set(0, 0.65, 0.01);
+  const whistleGeo = track(new THREE.CylinderGeometry(0.032, 0.032, 0.085, 10));
+  whistleGeo.rotateZ(Math.PI / 2);
+  const whistle = new THREE.Mesh(whistleGeo, silverMat);
+  whistle.position.set(0.02, 0.62, 0.21);
+  bodyGroup.add(collar, whistle);
+
+  // Red life-support backpack + yellow side capsule tank
+  const packGeo = track(new THREE.BoxGeometry(0.28, 0.28, 0.16));
+  const pack = new THREE.Mesh(packGeo, packRedMat);
+  pack.position.set(0, 0.47, -0.2);
+  const tankGeo = track(new THREE.CapsuleGeometry(0.052, 0.12, 6, 8));
+  const tank = new THREE.Mesh(tankGeo, yellowTankMat);
+  tank.position.set(-0.15, 0.49, -0.22);
+  bodyGroup.add(pack, tank);
+
+  // Articulated Cream Arms + Dark Cuffs + Orange-Red Gloves
+  const armGeo = track(new THREE.CapsuleGeometry(0.058, 0.15, 5, 8));
+  const cuffGeo = track(new THREE.CylinderGeometry(0.068, 0.068, 0.045, 10));
+  const gloveGeo = track(new THREE.SphereGeometry(0.078, 10, 8));
+
+  const leftArmPivot = new THREE.Group();
+  leftArmPivot.position.set(-0.22, 0.55, 0);
+  const lArm = new THREE.Mesh(armGeo, creamSuitMat);
+  lArm.position.y = -0.09;
+  const lCuff = new THREE.Mesh(cuffGeo, darkCuffMat);
+  lCuff.position.y = -0.18;
+  const lGlove = new THREE.Mesh(gloveGeo, gloveRedMat);
+  lGlove.position.y = -0.24;
+  leftArmPivot.add(lArm, lCuff, lGlove);
+  bodyGroup.add(leftArmPivot);
+
+  const rightArmPivot = new THREE.Group();
+  rightArmPivot.position.set(0.22, 0.55, 0);
+  const rArm = new THREE.Mesh(armGeo, creamSuitMat);
+  rArm.position.y = -0.09;
+  const rCuff = new THREE.Mesh(cuffGeo, darkCuffMat);
+  rCuff.position.y = -0.18;
+  const rGlove = new THREE.Mesh(gloveGeo, gloveRedMat);
+  rGlove.position.y = -0.24;
+  rightArmPivot.add(rArm, rCuff, rGlove);
+  bodyGroup.add(rightArmPivot);
+
+  // Stubby Cream Legs + Red-soled/trimmed Boots
+  const legGeo = track(new THREE.CapsuleGeometry(0.068, 0.12, 5, 8));
+  const shoeGeo = track(new THREE.BoxGeometry(0.135, 0.085, 0.21));
+  const soleGeo = track(new THREE.BoxGeometry(0.142, 0.032, 0.22));
+
+  const leftLegPivot = new THREE.Group();
+  leftLegPivot.position.set(-0.1, 0.24, 0);
+  const lLeg = new THREE.Mesh(legGeo, creamSuitMat);
+  lLeg.position.y = -0.09;
+  const lShoe = new THREE.Mesh(shoeGeo, creamSuitMat);
+  lShoe.position.set(0, -0.19, 0.04);
+  const lSole = new THREE.Mesh(soleGeo, redBtnMat);
+  lSole.position.set(0, -0.225, 0.04);
+  leftLegPivot.add(lLeg, lShoe, lSole);
+  bodyGroup.add(leftLegPivot);
+
+  const rightLegPivot = new THREE.Group();
+  rightLegPivot.position.set(0.1, 0.24, 0);
+  const rLeg = new THREE.Mesh(legGeo, creamSuitMat);
+  rLeg.position.y = -0.09;
+  const rShoe = new THREE.Mesh(shoeGeo, creamSuitMat);
+  rShoe.position.set(0, -0.19, 0.04);
+  const rSole = new THREE.Mesh(soleGeo, redBtnMat);
+  rSole.position.set(0, -0.225, 0.04);
+  rightLegPivot.add(rLeg, rShoe, rSole);
+  bodyGroup.add(rightLegPivot);
+
+  // Big Hocotate Head inside clear glass dome!
+  const headCenterY = 0.87;
+  const headGeo = track(new THREE.SphereGeometry(0.21, 14, 12));
+  const head = new THREE.Mesh(headGeo, skinMat);
+  head.position.y = headCenterY;
+  head.scale.set(1.06, 0.94, 1.0);
+  bodyGroup.add(head);
+
+  // Pointed Hocotate Ears on both sides
+  const earGeo = track(new THREE.ConeGeometry(0.068, 0.16, 6));
+  for (const side of [-1, 1]) {
+    const ear = new THREE.Mesh(earGeo, skinMat);
+    ear.position.set(side * 0.23, headCenterY - 0.01, -0.02);
+    ear.rotation.z = -side * 1.25;
+    ear.rotation.y = side * 0.32;
+    bodyGroup.add(ear);
+  }
+
+  // Iconic Big Bulbous Peach Nose
+  const bigNoseGeo = track(new THREE.SphereGeometry(0.115, 14, 12));
+  bigNoseGeo.scale(0.95, 0.88, 1.18);
+  const nose = new THREE.Mesh(bigNoseGeo, noseMat);
+  nose.position.set(0, headCenterY - 0.02, 0.235);
+  bodyGroup.add(nose);
+
+  // Iconic Closed Horizontal Line Eyes (-  -)
+  const eyeLineGeo = track(new THREE.CapsuleGeometry(0.014, 0.055, 4, 6));
+  eyeLineGeo.rotateZ(Math.PI / 2);
+  for (const side of [-1, 1]) {
+    const eyeLine = new THREE.Mesh(eyeLineGeo, lineEyeMat);
+    eyeLine.position.set(side * 0.085, headCenterY + 0.055, 0.195);
+    eyeLine.rotation.y = side * 0.22;
+    bodyGroup.add(eyeLine);
+  }
+
+  // Signature 3 little brown hair tufts on crown of head!
+  const tuftGeo = track(new THREE.ConeGeometry(0.026, 0.095, 6));
+  const tuftSpecs: Array<[number, number, number, number]> = [
+    [-0.042, headCenterY + 0.22, 0.02, 0.32],
+    [0.0, headCenterY + 0.235, 0.0, -0.06],
+    [0.045, headCenterY + 0.22, -0.02, -0.35],
+  ];
+  for (const [tx, ty, tz, rz] of tuftSpecs) {
+    const tuft = new THREE.Mesh(tuftGeo, hairMat);
+    tuft.position.set(tx, ty, tz);
+    tuft.rotation.z = rz;
+    tuft.rotation.x = 0.22;
+    bodyGroup.add(tuft);
+  }
+
+  // Wide Clear Glass Dome Helmet + Antenna + Glowing Pink Beacon Tip
+  const domeGeo = track(new THREE.SphereGeometry(0.32, 16, 14));
+  const dome = new THREE.Mesh(domeGeo, glassMat);
+  dome.position.y = headCenterY + 0.02;
+  dome.scale.set(1.06, 0.96, 1.06);
+
+  const antStemGeo = track(new THREE.CylinderGeometry(0.012, 0.015, 0.34, 6));
+  const antStem = new THREE.Mesh(antStemGeo, creamSuitMat);
+  antStem.position.set(0, headCenterY + 0.44, -0.07);
+  antStem.rotation.x = -0.35;
+
+  const antTipGeo = track(new THREE.SphereGeometry(0.058, 10, 10));
+  const antTip = new THREE.Mesh(antTipGeo, antGlowMat);
+  antTip.position.set(0, headCenterY + 0.59, -0.14);
+
+  bodyGroup.add(dome, antStem, antTip);
+
+  return {
+    root,
+    bodyGroup,
+    leftArmPivot,
+    rightArmPivot,
+    leftLegPivot,
+    rightLegPivot,
+  };
+}
+
+interface FlightState {
+  active: boolean;
+  t: number;
+  duration: number;
+  startX: number;
+  startY: number;
+  startZ: number;
+  endX: number;
+  endZ: number;
+}
+
 export class PikminWorldManager {
   public readonly root = new THREE.Group();
-  private readonly captainGroup = new THREE.Group();
+  private olimarRig!: OlimarRig;
   private readonly whistleRing: THREE.Mesh;
   private whistleAge = 99;
 
-  private readonly onions: Array<{ color: PikminColor; x: number; z: number; group: THREE.Group }> = [];
+  private readonly onions: Array<{
+    color: PikminColor;
+    x: number;
+    y: number;
+    z: number;
+    group: THREE.Group;
+    rotor: THREE.Group;
+    flight: FlightState;
+  }> = [];
   private readonly shipPos = new THREE.Vector3();
   private readonly shipGroup = new THREE.Group();
+  private shipThrusterL!: THREE.Mesh;
+  private shipThrusterR!: THREE.Mesh;
+  private shipFlight: FlightState = {
+    active: false,
+    t: 0,
+    duration: 2.3,
+    startX: 0,
+    startY: 0,
+    startZ: 0,
+    endX: 0,
+    endZ: 0,
+  };
+  private onionFlightCooldown = 0;
 
   private readonly pikmin: PikminUnit[] = [];
   private readonly pellets: PelletItem[] = [];
@@ -692,6 +1357,8 @@ export class PikminWorldManager {
   private vx = 0;
   private vz = 0;
   private yaw = 0;
+  private walkPhase = 0;
+  private stepAccum = 0;
   private collectedParts = 0;
 
   private readonly disposables: Array<{ dispose: () => void }> = [];
@@ -699,7 +1366,8 @@ export class PikminWorldManager {
 
   constructor(isSoftwareGl: boolean) {
     this.isSoftwareGl = isSoftwareGl;
-    this.buildCaptainRig();
+    this.olimarRig = buildOlimarRig(isSoftwareGl, this.disposables);
+    this.root.add(this.olimarRig.root);
     this.buildDolphinShip();
     this.buildOnions();
 
@@ -720,169 +1388,229 @@ export class PikminWorldManager {
     this.root.visible = false;
   }
 
-  private buildCaptainRig() {
-    const suitMat = new THREE.MeshStandardMaterial({ color: '#f8fafc', roughness: 0.42 });
-    const trimMat = new THREE.MeshStandardMaterial({ color: '#dc2626', roughness: 0.5 });
-    const glassMat = new THREE.MeshPhysicalMaterial({
-      color: '#bae6fd',
-      roughness: 0.08,
-      transparent: true,
-      opacity: 0.55,
-    });
-    const beaconMat = new THREE.MeshStandardMaterial({
-      color: '#fde047',
-      emissive: '#eab308',
-      emissiveIntensity: 0.9,
-    });
-    const bodyGeo = new THREE.CapsuleGeometry(0.18, 0.34, 6, 12);
-    const helmGeo = new THREE.SphereGeometry(0.24, 14, 12);
-    const noseGeo = new THREE.SphereGeometry(0.07, 8, 8);
-    const antGeo = new THREE.CylinderGeometry(0.015, 0.015, 0.25, 6);
-    const bulbGeo = new THREE.SphereGeometry(0.065, 10, 10);
-
-    const body = new THREE.Mesh(bodyGeo, suitMat);
-    body.position.y = 0.46;
-    const packGeo = new THREE.BoxGeometry(0.24, 0.28, 0.14);
-    const pack = new THREE.Mesh(packGeo, trimMat);
-    pack.position.set(0, 0.52, -0.18);
-    const helm = new THREE.Mesh(helmGeo, glassMat);
-    helm.position.y = 0.9;
-    const headCore = new THREE.Mesh(new THREE.SphereGeometry(0.16, 10, 10), suitMat);
-    headCore.position.y = 0.88;
-    const nose = new THREE.Mesh(noseGeo, trimMat);
-    nose.position.set(0, 0.88, 0.16);
-    const ant = new THREE.Mesh(antGeo, suitMat);
-    ant.position.set(0, 1.24, 0);
-    const bulb = new THREE.Mesh(bulbGeo, beaconMat);
-    bulb.position.set(0, 1.38, 0);
-
-    this.captainGroup.add(body, pack, helm, headCore, nose, ant, bulb);
-    this.root.add(this.captainGroup);
-    this.disposables.push(
-      suitMat,
-      trimMat,
-      glassMat,
-      beaconMat,
-      bodyGeo,
-      helmGeo,
-      noseGeo,
-      antGeo,
-      bulbGeo,
-      packGeo,
-    );
-  }
-
   private buildDolphinShip() {
     const hullMat = new THREE.MeshStandardMaterial({
-      color: '#e2e8f0',
-      roughness: 0.28,
-      metalness: 0.72,
+      color: '#f8fafc',
+      roughness: 0.25,
+      metalness: 0.55,
     });
-    const redMat = new THREE.MeshStandardMaterial({ color: '#dc2626', roughness: 0.42 });
+    const redMat = new THREE.MeshStandardMaterial({ color: '#dc2626', roughness: 0.36 });
+    const darkMetalMat = new THREE.MeshStandardMaterial({
+      color: '#334155',
+      roughness: 0.4,
+      metalness: 0.8,
+    });
     const glassMat = new THREE.MeshStandardMaterial({
       color: '#38bdf8',
-      emissive: '#0369a1',
-      emissiveIntensity: 0.35,
-      roughness: 0.15,
+      emissive: '#0284c7',
+      emissiveIntensity: 0.45,
+      roughness: 0.12,
+      metalness: 0.3,
     });
-    const hullGeo = new THREE.CylinderGeometry(0.65, 0.92, 2.2, 16);
-    const noseGeo = new THREE.ConeGeometry(0.65, 1.0, 16);
-    const finGeo = new THREE.BoxGeometry(0.12, 0.95, 0.68);
-    const domeGeo = new THREE.SphereGeometry(0.45, 12, 10);
+    const flameMat = new THREE.MeshBasicMaterial({
+      color: '#38bdf8',
+      transparent: true,
+      opacity: 0.9,
+      side: THREE.DoubleSide,
+    });
+
+    // Bulbous S.S. Dolphin Rocket Fuselage + Red Nosecone
+    const hullGeo = new THREE.CylinderGeometry(0.66, 0.96, 1.9, 18);
+    const baseRingGeo = new THREE.CylinderGeometry(0.98, 0.72, 0.55, 18);
+    const noseGeo = new THREE.ConeGeometry(0.68, 1.15, 18);
+    const domeFrameGeo = new THREE.TorusGeometry(0.42, 0.065, 10, 20);
+    const domeGeo = new THREE.SphereGeometry(0.39, 14, 12);
+    const podGeo = new THREE.CylinderGeometry(0.24, 0.34, 1.15, 14);
+    const nozzleGeo = new THREE.CylinderGeometry(0.24, 0.36, 0.32, 14);
+    const dorsalGeo = new THREE.BoxGeometry(0.12, 0.85, 0.58);
+    const flameGeo = new THREE.ConeGeometry(0.32, 1.25, 12);
+    flameGeo.rotateX(Math.PI);
 
     const hull = new THREE.Mesh(hullGeo, hullMat);
-    hull.position.y = 1.25;
+    hull.position.y = 1.48;
     hull.castShadow = !this.isSoftwareGl;
+
+    const baseSkirt = new THREE.Mesh(baseRingGeo, redMat);
+    baseSkirt.position.y = 0.52;
+
     const nose = new THREE.Mesh(noseGeo, redMat);
-    nose.position.y = 2.85;
+    nose.position.y = 2.98;
+    nose.castShadow = !this.isSoftwareGl;
+
+    // Circular Blue Cockpit Porthole
+    const domeFrame = new THREE.Mesh(domeFrameGeo, darkMetalMat);
+    domeFrame.position.set(0, 1.65, 0.78);
     const dome = new THREE.Mesh(domeGeo, glassMat);
-    dome.position.set(0, 1.85, 0.42);
-    for (let i = 0; i < 3; i++) {
-      const a = (i * Math.PI * 2) / 3;
-      const fin = new THREE.Mesh(finGeo, redMat);
-      fin.position.set(Math.sin(a) * 0.9, 0.55, Math.cos(a) * 0.9);
-      fin.rotation.y = a;
-      this.shipGroup.add(fin);
+    dome.position.set(0, 1.65, 0.72);
+
+    // Dorsal Tail Fin
+    const dorsal = new THREE.Mesh(dorsalGeo, redMat);
+    dorsal.position.set(0, 0.95, -0.95);
+    dorsal.rotation.x = -0.35;
+
+    // Twin Outrigger Retro Rocket Pods (Left & Right)
+    for (const side of [-1, 1]) {
+      const pod = new THREE.Mesh(podGeo, hullMat);
+      pod.position.set(side * 1.18, 0.88, 0);
+      pod.rotation.z = side * 0.2;
+      const bell = new THREE.Mesh(nozzleGeo, redMat);
+      bell.position.set(side * 1.28, 0.25, 0);
+      this.shipGroup.add(pod, bell);
     }
-    this.shipGroup.add(hull, nose, dome);
+
+    this.shipThrusterL = new THREE.Mesh(flameGeo, flameMat);
+    this.shipThrusterL.position.set(-1.28, -0.42, 0);
+    this.shipThrusterL.visible = false;
+    this.shipThrusterR = new THREE.Mesh(flameGeo, flameMat);
+    this.shipThrusterR.position.set(1.28, -0.42, 0);
+    this.shipThrusterR.visible = false;
+
+    this.shipGroup.add(
+      hull,
+      baseSkirt,
+      nose,
+      domeFrame,
+      dome,
+      dorsal,
+      this.shipThrusterL,
+      this.shipThrusterR,
+    );
     this.root.add(this.shipGroup);
-    this.disposables.push(hullMat, redMat, glassMat, hullGeo, noseGeo, finGeo, domeGeo);
+    this.disposables.push(
+      hullMat,
+      redMat,
+      darkMetalMat,
+      glassMat,
+      flameMat,
+      hullGeo,
+      baseRingGeo,
+      noseGeo,
+      domeFrameGeo,
+      domeGeo,
+      podGeo,
+      nozzleGeo,
+      dorsalGeo,
+      flameGeo,
+    );
   }
 
   private buildOnions() {
     const colors: PikminColor[] = ['red', 'yellow', 'blue'];
-    const legGeo = new THREE.CylinderGeometry(0.04, 0.05, 1.9, 6);
-    const bulbGeo = new THREE.SphereGeometry(0.68, 16, 12);
-    const legMat = new THREE.MeshStandardMaterial({ color: '#d6d3d1', roughness: 0.6 });
-    this.disposables.push(legGeo, bulbGeo, legMat);
+    const legUpperGeo = new THREE.CylinderGeometry(0.048, 0.04, 1.15, 8);
+    const legLowerGeo = new THREE.CylinderGeometry(0.036, 0.055, 1.15, 8);
+    const bulbGeo = new THREE.SphereGeometry(0.76, 18, 14);
+    const bandGeo = new THREE.TorusGeometry(0.68, 0.09, 8, 20);
+    bandGeo.rotateX(Math.PI / 2);
+    const beamGeo = new THREE.CylinderGeometry(0.18, 0.42, 0.55, 14, 1, true);
+    const petalGeo = new THREE.SphereGeometry(0.24, 10, 8);
+    petalGeo.scale(1.65, 0.22, 0.72);
+
+    const legMat = new THREE.MeshStandardMaterial({ color: '#e7e5e4', roughness: 0.48 });
+    const whiteMat = new THREE.MeshStandardMaterial({ color: '#ffffff', roughness: 0.35 });
+    const stemMat = new THREE.MeshStandardMaterial({ color: '#4d7c0f', roughness: 0.55 });
+    this.disposables.push(
+      legUpperGeo,
+      legLowerGeo,
+      bulbGeo,
+      bandGeo,
+      beamGeo,
+      petalGeo,
+      legMat,
+      whiteMat,
+      stemMat,
+    );
 
     for (const color of colors) {
       const g = new THREE.Group();
       const domeMat = new THREE.MeshStandardMaterial({
         color: PIKMIN_HEX[color],
         emissive: PIKMIN_HEX[color],
-        emissiveIntensity: 0.25,
-        roughness: 0.35,
+        emissiveIntensity: 0.22,
+        roughness: 0.34,
       });
-      this.disposables.push(domeMat);
+      const beamMat = new THREE.MeshBasicMaterial({
+        color: PIKMIN_HEX[color],
+        transparent: true,
+        opacity: 0.28,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      this.disposables.push(domeMat, beamMat);
 
+      // Bulbous Teardrop Onion Dome + White Striated Collar Band
       const bulb = new THREE.Mesh(bulbGeo, domeMat);
-      bulb.scale.set(1.15, 0.78, 1.15);
-      bulb.position.y = 1.55;
+      bulb.scale.set(1.16, 0.88, 1.16);
+      bulb.position.y = 1.72;
       bulb.castShadow = !this.isSoftwareGl;
-      g.add(bulb);
+      const band = new THREE.Mesh(bandGeo, whiteMat);
+      band.position.y = 1.48;
+      const beam = new THREE.Mesh(beamGeo, beamMat);
+      beam.position.y = 0.85;
+      g.add(bulb, band, beam);
 
+      // Spinning 3-Petal Pinwheel Propeller on crown!
+      const rotor = new THREE.Group();
+      rotor.position.y = 2.46;
+      const stem = new THREE.Mesh(new THREE.CylinderGeometry(0.05, 0.06, 0.22, 8), stemMat);
+      stem.position.y = -0.1;
+      rotor.add(stem);
+      for (let p = 0; p < 3; p++) {
+        const ang = (p * Math.PI * 2) / 3;
+        const pet = new THREE.Mesh(petalGeo, whiteMat);
+        pet.position.set(Math.cos(ang) * 0.34, 0, Math.sin(ang) * 0.34);
+        pet.rotation.y = -ang;
+        pet.rotation.z = 0.22;
+        rotor.add(pet);
+      }
+      g.add(rotor);
+
+      // 3 Slender Jointed Tripod Legs (hip knee + splayed foot)
       for (let i = 0; i < 3; i++) {
         const a = (i * Math.PI * 2) / 3;
-        const leg = new THREE.Mesh(legGeo, legMat);
-        leg.position.set(Math.sin(a) * 0.52, 0.78, Math.cos(a) * 0.52);
-        leg.rotation.z = -Math.sin(a) * 0.36;
-        leg.rotation.x = Math.cos(a) * 0.36;
-        g.add(leg);
+        const hipX = Math.sin(a) * 0.56;
+        const hipZ = Math.cos(a) * 0.56;
+        const kneeX = Math.sin(a) * 1.05;
+        const kneeZ = Math.cos(a) * 1.05;
+
+        const legU = new THREE.Mesh(legUpperGeo, legMat);
+        legU.position.set((hipX + kneeX) * 0.5, 1.32, (hipZ + kneeZ) * 0.5);
+        legU.rotation.z = -Math.sin(a) * 0.48;
+        legU.rotation.x = Math.cos(a) * 0.48;
+
+        const legL = new THREE.Mesh(legLowerGeo, legMat);
+        legL.position.set(kneeX * 0.94, 0.52, kneeZ * 0.94);
+        legL.rotation.z = Math.sin(a) * 0.14;
+        legL.rotation.x = -Math.cos(a) * 0.14;
+
+        g.add(legU, legL);
       }
+
       this.root.add(g);
-      this.onions.push({ color, x: 0, z: 0, group: g });
+      this.onions.push({
+        color,
+        x: 0,
+        y: 0,
+        z: 0,
+        group: g,
+        rotor,
+        flight: {
+          active: false,
+          t: 0,
+          duration: 2.1,
+          startX: 0,
+          startY: 0,
+          startZ: 0,
+          endX: 0,
+          endZ: 0,
+        },
+      });
     }
   }
 
   private createPikminMesh(color: PikminColor): THREE.Group {
-    const g = new THREE.Group();
-    const mat = new THREE.MeshStandardMaterial({ color: PIKMIN_HEX[color], roughness: 0.5 });
-    const leafMat = new THREE.MeshStandardMaterial({ color: '#4ade80', roughness: 0.55 });
-    const eyeMat = new THREE.MeshBasicMaterial({ color: '#ffffff' });
-    const pupilMat = new THREE.MeshBasicMaterial({ color: '#0f172a' });
-
-    const bodyGeo = new THREE.CapsuleGeometry(0.075, 0.18, 4, 8);
-    const headGeo = new THREE.SphereGeometry(0.095, 10, 8);
-    const stemGeo = new THREE.CylinderGeometry(0.012, 0.015, 0.18, 5);
-    const leafGeo = new THREE.SphereGeometry(0.065, 6, 6);
-    leafGeo.scale(1.3, 0.28, 0.75);
-    const eyeGeo = new THREE.SphereGeometry(0.025, 6, 6);
-
-    const body = new THREE.Mesh(bodyGeo, mat);
-    body.position.y = 0.16;
-    const head = new THREE.Mesh(headGeo, mat);
-    head.position.y = 0.34;
-    const stem = new THREE.Mesh(stemGeo, leafMat);
-    stem.position.y = 0.49;
-    const leaf = new THREE.Mesh(leafGeo, leafMat);
-    leaf.position.set(0.04, 0.58, 0);
-    leaf.rotation.z = -0.35;
-
-    const eL = new THREE.Mesh(eyeGeo, eyeMat);
-    eL.position.set(-0.042, 0.35, 0.078);
-    const eR = new THREE.Mesh(eyeGeo, eyeMat);
-    eR.position.set(0.042, 0.35, 0.078);
-    const pL = new THREE.Mesh(eyeGeo, pupilMat);
-    pL.scale.setScalar(0.5);
-    pL.position.set(-0.042, 0.35, 0.096);
-    const pR = new THREE.Mesh(eyeGeo, pupilMat);
-    pR.scale.setScalar(0.5);
-    pR.position.set(0.042, 0.35, 0.096);
-
-    g.add(body, head, stem, leaf, eL, eR, pL, pR);
-    this.disposables.push(mat, leafMat, eyeMat, pupilMat, bodyGeo, headGeo, stemGeo, leafGeo, eyeGeo);
-    return g;
+    const stages: Array<'leaf' | 'bud' | 'flower'> = ['leaf', 'bud', 'flower'];
+    const stage = stages[this.pikmin.length % stages.length];
+    return buildAccuratePikminModel(color, stage, this.disposables);
   }
 
   public spawnExpedition(
@@ -906,22 +1634,30 @@ export class PikminWorldManager {
     this.vx = 0;
     this.vz = 0;
     this.collectedParts = 0;
+    this.shipFlight.active = false;
+    this.shipThrusterL.visible = false;
+    this.shipThrusterR.visible = false;
+    this.shipGroup.rotation.set(0, 0, 0);
 
     // Position Dolphin Ship & 3 Onions around base camp
-    this.shipPos.set(anchorX - 4.5, getTerrainHeight(anchorX - 4.5, anchorZ - 4.0), anchorZ - 4.0);
+    this.shipPos.set(anchorX - 4.8, getTerrainHeight(anchorX - 4.8, anchorZ - 4.2), anchorZ - 4.2);
     this.shipGroup.position.copy(this.shipPos);
 
     const onionOffsets = [
-      [4.5, -4.5],
-      [6.2, 2.5],
-      [-5.5, 4.5],
+      [4.8, -4.6],
+      [6.4, 2.8],
+      [-5.6, 4.8],
     ];
     for (let i = 0; i < this.onions.length; i++) {
       const ox = anchorX + onionOffsets[i][0];
       const oz = anchorZ + onionOffsets[i][1];
+      const oy = getTerrainHeight(ox, oz);
       this.onions[i].x = ox;
+      this.onions[i].y = oy;
       this.onions[i].z = oz;
-      this.onions[i].group.position.set(ox, getTerrainHeight(ox, oz), oz);
+      this.onions[i].flight.active = false;
+      this.onions[i].group.position.set(ox, oy, oz);
+      this.onions[i].group.rotation.set(0, 0, 0);
     }
 
     // Spawn starting 15 Pikmin squad (5 Red, 5 Yellow, 5 Blue)
@@ -1130,6 +1866,7 @@ export class PikminWorldManager {
     unit.vy = 6.2;
     unit.task = 'thrown';
     unit.targetIdx = -1;
+    soundFX.playAction('throw');
   }
 
   public whistleRally(onNotify: (msg: string) => void) {
@@ -1137,6 +1874,7 @@ export class PikminWorldManager {
     this.whistleRing.position.set(this.x, this.y + 0.06, this.z);
     this.whistleRing.scale.setScalar(0.5);
     this.whistleRing.visible = true;
+    soundFX.playAction('whistle');
 
     let rallied = 0;
     for (const p of this.pikmin) {
@@ -1149,10 +1887,13 @@ export class PikminWorldManager {
     onNotify(rallied > 0 ? `Whistled ${rallied} Pikmin back to squad` : 'Squad rallied!');
   }
 
-  public step(ctx: ModeUpdateContext): ModeStateSummary {
+  public step(
+    ctx: ModeUpdateContext,
+    onAttackNpc?: (px: number, pz: number) => boolean,
+  ): ModeStateSummary {
     const { dt, elapsedSec, getTerrainHeight, sampleBuildings, sampleTrees, onNotify } = ctx;
 
-    // Captain movement
+    // Captain Olimar movement + articulated walk + footstep audio
     const walkSpeed = 6.8;
     this.vx = THREE.MathUtils.lerp(this.vx, ctx.wishX * walkSpeed, Math.min(1, dt * 11));
     this.vz = THREE.MathUtils.lerp(this.vz, ctx.wishZ * walkSpeed, Math.min(1, dt * 11));
@@ -1178,9 +1919,127 @@ export class PikminWorldManager {
       while (diff > Math.PI) diff -= Math.PI * 2;
       while (diff < -Math.PI) diff += Math.PI * 2;
       this.yaw += diff * Math.min(1, dt * 12);
+
+      this.walkPhase += dt * (4.0 + horizSpeed * 1.4);
+      const sw = Math.sin(this.walkPhase) * 0.72;
+      this.olimarRig.leftLegPivot.rotation.x = sw;
+      this.olimarRig.rightLegPivot.rotation.x = -sw;
+      this.olimarRig.leftArmPivot.rotation.x = -sw * 0.85;
+      this.olimarRig.rightArmPivot.rotation.x = sw * 0.85;
+      this.olimarRig.bodyGroup.position.y = Math.abs(Math.sin(this.walkPhase)) * 0.04;
+
+      this.stepAccum += horizSpeed * dt;
+      if (this.stepAccum >= 1.55) {
+        this.stepAccum = 0;
+        soundFX.playFootstep('pikmin', 0.9);
+      }
+    } else {
+      this.olimarRig.leftLegPivot.rotation.x = 0;
+      this.olimarRig.rightLegPivot.rotation.x = 0;
+      this.olimarRig.leftArmPivot.rotation.x = 0;
+      this.olimarRig.rightArmPivot.rotation.x = 0;
+      this.olimarRig.bodyGroup.position.y = 0;
     }
-    this.captainGroup.position.set(this.x, this.y, this.z);
-    this.captainGroup.rotation.y = this.yaw;
+
+    this.olimarRig.root.position.set(this.x, this.y, this.z);
+    this.olimarRig.root.rotation.y = this.yaw;
+
+    // Auto fly-to-player when S.S. Dolphin or Onions are left far behind!
+    this.onionFlightCooldown = Math.max(0, this.onionFlightCooldown - dt);
+    const shipDist = Math.hypot(this.x - this.shipPos.x, this.z - this.shipPos.z);
+    if (!this.shipFlight.active && shipDist > 26.0) {
+      this.shipFlight = {
+        active: true,
+        t: 0,
+        duration: 2.4,
+        startX: this.shipPos.x,
+        startY: this.shipPos.y,
+        startZ: this.shipPos.z,
+        endX: this.x - 5.2,
+        endZ: this.z - 4.8,
+      };
+      this.shipThrusterL.visible = true;
+      this.shipThrusterR.visible = true;
+      onNotify('S.S. Dolphin launched & flying near Olimar!');
+    }
+
+    if (this.shipFlight.active) {
+      this.shipFlight.t += dt / this.shipFlight.duration;
+      const p = Math.min(1, this.shipFlight.t);
+      const ease = p * p * (3 - 2 * p);
+      const endY = getTerrainHeight(this.shipFlight.endX, this.shipFlight.endZ);
+      const cx = THREE.MathUtils.lerp(this.shipFlight.startX, this.shipFlight.endX, ease);
+      const cz = THREE.MathUtils.lerp(this.shipFlight.startZ, this.shipFlight.endZ, ease);
+      const cy =
+        THREE.MathUtils.lerp(this.shipFlight.startY, endY, ease) +
+        Math.sin(p * Math.PI) * 12.5;
+      this.shipPos.set(cx, cy, cz);
+      this.shipGroup.position.copy(this.shipPos);
+      this.shipGroup.rotation.y = Math.atan2(
+        this.shipFlight.endX - this.shipFlight.startX,
+        this.shipFlight.endZ - this.shipFlight.startZ,
+      );
+      this.shipGroup.rotation.x = (1 - p) * 0.24 * Math.sin(p * Math.PI);
+      this.shipThrusterL.scale.y = 0.8 + Math.sin(elapsedSec * 36) * 0.25;
+      this.shipThrusterR.scale.y = 0.8 + Math.cos(elapsedSec * 36) * 0.25;
+
+      if (p >= 1) {
+        this.shipFlight.active = false;
+        this.shipPos.y = endY;
+        this.shipGroup.position.copy(this.shipPos);
+        this.shipGroup.rotation.set(0, 0, 0);
+        this.shipThrusterL.visible = false;
+        this.shipThrusterR.visible = false;
+      }
+    }
+
+    const onionLandOffsets: Array<[number, number]> = [
+      [5.2, -4.6],
+      [6.6, 2.8],
+      [-5.6, 5.0],
+    ];
+    for (let i = 0; i < this.onions.length; i++) {
+      const onion = this.onions[i];
+      onion.rotor.rotation.y += dt * (onion.flight.active ? 18.0 : 2.2);
+      const dist = Math.hypot(this.x - onion.x, this.z - onion.z);
+      if (!onion.flight.active && dist > 28.0) {
+        const [oxOff, ozOff] = onionLandOffsets[i] || [5.5, 0];
+        onion.flight = {
+          active: true,
+          t: 0,
+          duration: 2.1 + i * 0.15,
+          startX: onion.x,
+          startY: onion.y,
+          startZ: onion.z,
+          endX: this.x + oxOff,
+          endZ: this.z + ozOff,
+        };
+        if (this.onionFlightCooldown <= 0) {
+          this.onionFlightCooldown = 4.0;
+          onNotify('Onions lifted off to fly near you!');
+        }
+      }
+
+      if (onion.flight.active) {
+        onion.flight.t += dt / onion.flight.duration;
+        const p = Math.min(1, onion.flight.t);
+        const ease = p * p * (3 - 2 * p);
+        const endY = getTerrainHeight(onion.flight.endX, onion.flight.endZ);
+        onion.x = THREE.MathUtils.lerp(onion.flight.startX, onion.flight.endX, ease);
+        onion.z = THREE.MathUtils.lerp(onion.flight.startZ, onion.flight.endZ, ease);
+        onion.y =
+          THREE.MathUtils.lerp(onion.flight.startY, endY, ease) +
+          Math.sin(p * Math.PI) * 10.5;
+        onion.group.position.set(onion.x, onion.y, onion.z);
+        onion.group.rotation.z = Math.sin(p * Math.PI * 2) * 0.12;
+        if (p >= 1) {
+          onion.flight.active = false;
+          onion.y = endY;
+          onion.group.position.set(onion.x, onion.y, onion.z);
+          onion.group.rotation.set(0, 0, 0);
+        }
+      }
+    }
 
     // Whistle ring fade
     if (this.whistleAge < 0.75) {
@@ -1236,6 +2095,14 @@ export class PikminWorldManager {
             p.task = 'follow';
             break;
           }
+        }
+
+        if (p.task === 'thrown' && onAttackNpc?.(p.x, p.z)) {
+          p.vy = 3.8;
+          p.vx = -p.vx * 0.35;
+          p.vz = -p.vz * 0.35;
+          p.task = 'follow';
+          onNotify('Pikmin struck a citizen!');
         }
 
         if (p.task === 'thrown') {
@@ -1395,6 +2262,7 @@ export class MysteryBotManager {
   private readonly gyroRing: THREE.Mesh;
 
   private customObject: THREE.Group | null = null;
+  private shaderMaterials: THREE.ShaderMaterial[] = [];
   private mixer: THREE.AnimationMixer | null = null;
   private idleAction: THREE.AnimationAction | null = null;
   private moveAction: THREE.AnimationAction | null = null;
@@ -1449,6 +2317,7 @@ export class MysteryBotManager {
   public setCustomModel(loaded: LoadedCustomModel): void {
     this.clearCustomModel();
     this.customObject = loaded.object;
+    this.shaderMaterials = loaded.shaderMaterials || [];
     this.customModelName = loaded.name;
     this.customMount.add(loaded.object);
     this.defaultRig.visible = false;
@@ -1479,6 +2348,7 @@ export class MysteryBotManager {
     this.idleAction = null;
     this.moveAction = null;
     this.activeAnimMode = 'none';
+    this.shaderMaterials = [];
     if (this.customObject) {
       this.customMount.remove(this.customObject);
       disposeObject3DTree(this.customObject);
@@ -1597,6 +2467,17 @@ export class MysteryBotManager {
         this.idleAction.timeScale = 1.0;
       }
       this.mixer.update(dt);
+    }
+
+    if (this.shaderMaterials.length > 0) {
+      for (let i = 0; i < this.shaderMaterials.length; i++) {
+        const sm = this.shaderMaterials[i];
+        if (!sm.uniforms) continue;
+        if (sm.uniforms.uTime) sm.uniforms.uTime.value = elapsedSec;
+        if (sm.uniforms.time) sm.uniforms.time.value = elapsedSec;
+        if (sm.uniforms.u_time) sm.uniforms.u_time.value = elapsedSec;
+        if (sm.uniforms.iTime) sm.uniforms.iTime.value = elapsedSec;
+      }
     }
 
     return {

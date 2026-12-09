@@ -7,16 +7,22 @@ import {
   latLngToLocal,
   localToLatLng,
   PHASE_META,
+  type AppStageMode,
   type CameraAngleMode,
   type HydroPhase,
   type PlayableCharacterId,
   type PlayerTelemetry,
+  type WorldEnvironmentMode,
   type WorldLocation,
   type WorldNode,
 } from '../types/world';
 import { SPH_PARTICLE_COUNT, SphFluidSystem } from '../simulation/sphFluid';
+import { multiplayerManager } from '../simulation/multiplayerClient';
 import { SmoothWaterRenderer } from '../simulation/waterSurface';
-import { loadCustom3DModelFromFile } from '../simulation/customModelLoader';
+import {
+  disposeObject3DTree,
+  loadCustom3DModelsFromFiles,
+} from '../simulation/customModelLoader';
 import {
   fetchTileRoadData,
   findNearestRoadLatLng,
@@ -28,6 +34,7 @@ import {
   buildTileBuildingsBundle,
   fetchTileBuildingFootprints,
   sampleCollidersPush,
+  setBuildingsNightFactor,
   type BuildingCollider,
   type RawBuildingFootprint,
 } from '../simulation/buildings3d';
@@ -43,16 +50,27 @@ import {
   CartoonHeroManager,
   CityNpcManager,
   HumanAndCarsManager,
+  MarioHeroManager,
   MysteryBotManager,
   PikminWorldManager,
+  PizzaHeroManager,
+  PlaneHeroManager,
   PlatformerManager,
+  TileHopperManager,
   type ModeStateSummary,
+  type ModeUpdateContext,
+  type ScrambleKey,
 } from '../simulation/characterModes';
+import {
+  fetchElevationGridWithFallback,
+  isStaticHostingDetected,
+} from '../simulation/clientGeoApi';
 import { createSunlitSkyboxAndEnvironment } from '../simulation/skyboxEnvironment';
 import {
   buildCompositeFixtures,
   type AnimatedFixtureRef,
 } from '../simulation/worldFixtures';
+import { soundFX } from '../simulation/soundEffects';
 
 export interface FluidCommandRef {
   resetToWell: () => void;
@@ -73,10 +91,31 @@ export interface FluidCommandRef {
   generatePlatformLevel: () => void;
   throwPikmin: () => void;
   whistlePikmin: () => void;
-  loadCustomModelFile: (file: File) => Promise<void>;
+  pizzaJumpWallKick: () => void;
+  pizzaGrabDash: () => void;
+  pizzaUppercut: () => void;
+  pizzaSetSuperJumpHold: (held: boolean) => void;
+  pizzaBodySlam: () => void;
+  pizzaTaunt: () => void;
+  knightKeyPress: (key: ScrambleKey) => void;
+  knightShieldBash: () => void;
+  humanPunch: () => void;
+  marioJump: () => void;
+  marioSetCrouch: (held: boolean) => void;
+  marioDive: () => void;
+  marioThrowCappy: (hold: boolean) => void;
+  marioReleaseCappy: () => void;
+  marioSpinThrow: () => void;
+  marioUncapture: () => void;
+  planeBarrelRoll: () => void;
+  planeSetThrottle: (val: number, isDelta?: boolean) => void;
+  planeResetFlight: () => void;
+  loadCustomModelFile: (fileOrFiles: File | FileList | File[]) => Promise<void>;
   setCustomModelScale: (scale: number) => void;
   rotateCustomModel90: () => void;
   clearCustomModel: () => void;
+  importCustomWorldFile: (fileOrFiles: File | FileList | File[]) => Promise<void>;
+  clearCustomWorld: () => void;
 }
 
 interface FluidWorldCanvasProps {
@@ -87,6 +126,11 @@ interface FluidWorldCanvasProps {
   zoomDistance: number;
   cameraAngle: CameraAngleMode;
   isRoad2DMode: boolean;
+  hiResMapEnabled?: boolean;
+  appStage?: AppStageMode;
+  worldEnvMode?: WorldEnvironmentMode;
+  timeOfDayHours?: number;
+  autoDayNight?: boolean;
   isActiveView: boolean;
   commandRef: React.MutableRefObject<FluidCommandRef | null>;
   onPhaseChange: (phase: HydroPhase, sourceLabel?: string) => void;
@@ -113,6 +157,10 @@ const _euler = new THREE.Euler();
 const _mat4 = new THREE.Matrix4();
 const _ndc = new THREE.Vector2();
 const _raycaster = new THREE.Raycaster();
+const _groundRaycaster = new THREE.Raycaster();
+const _downVec = new THREE.Vector3(0, -1, 0);
+const _rayOrigin = new THREE.Vector3();
+const _whiteVoidColor = new THREE.Color('#ffffff');
 const _sunDirection = new THREE.Vector3(0.52, 0.56, 0.64).normalize();
 
 function sampleGridBilinear(
@@ -191,6 +239,11 @@ export function FluidWorldCanvas({
   zoomDistance,
   cameraAngle,
   isRoad2DMode,
+  hiResMapEnabled = false,
+  appStage = 'world',
+  worldEnvMode = 'city',
+  timeOfDayHours = 13.5,
+  autoDayNight = false,
   isActiveView,
   commandRef,
   onPhaseChange,
@@ -220,10 +273,29 @@ export function FluidWorldCanvas({
   const isRoad2DModeRef = useRef<boolean>(isRoad2DMode);
   isRoad2DModeRef.current = isRoad2DMode;
 
+  const hiResMapEnabledRef = useRef<boolean>(hiResMapEnabled);
+  hiResMapEnabledRef.current = hiResMapEnabled;
+
+  const appStageRef = useRef<AppStageMode>(appStage);
+  appStageRef.current = appStage;
+
+  const worldEnvModeRef = useRef<WorldEnvironmentMode>(worldEnvMode);
+  worldEnvModeRef.current = worldEnvMode;
+
+  const autoDayNightRef = useRef<boolean>(autoDayNight);
+  autoDayNightRef.current = autoDayNight;
+
+  const simDayHoursRef = useRef<number>(timeOfDayHours);
+  useEffect(() => {
+    simDayHoursRef.current = timeOfDayHours;
+  }, [timeOfDayHours]);
+
   const isActiveViewRef = useRef(isActiveView);
   isActiveViewRef.current = isActiveView;
 
   const syncRoadModeRef = useRef<((enabled: boolean) => void) | null>(null);
+  const syncHiResModeRef = useRef<((enabled: boolean) => void) | null>(null);
+  const syncStageVisibilityRef = useRef<(() => void) | null>(null);
 
   const callbacksRef = useRef({
     onPhaseChange,
@@ -292,6 +364,14 @@ export function FluidWorldCanvas({
   }, [isRoad2DMode]);
 
   useEffect(() => {
+    syncHiResModeRef.current?.(hiResMapEnabled);
+  }, [hiResMapEnabled]);
+
+  useEffect(() => {
+    syncStageVisibilityRef.current?.();
+  }, [appStage, worldEnvMode]);
+
+  useEffect(() => {
     const container = mountRef.current;
     if (!container) return;
 
@@ -336,6 +416,13 @@ export function FluidWorldCanvas({
 
     const scene = new THREE.Scene();
     scene.fog = new THREE.FogExp2('#cfe5f5', 0.00055);
+
+    const remotePlayersGroup = new THREE.Group();
+    scene.add(remotePlayersGroup);
+    const remoteMeshes = new Map<
+      string,
+      { group: THREE.Group; labelSprite: THREE.Sprite; charType: string }
+    >();
 
     const camera = new THREE.PerspectiveCamera(
       52,
@@ -504,6 +591,39 @@ export function FluidWorldCanvas({
       });
     }
 
+    // White Void floor disc + Custom World root container
+    const voidFloorGroup = new THREE.Group();
+    const voidDiscGeo = new THREE.CircleGeometry(28, 48);
+    voidDiscGeo.rotateX(-Math.PI / 2);
+    const voidDiscMat = new THREE.MeshStandardMaterial({
+      color: '#f8fafc',
+      roughness: 0.92,
+      metalness: 0.02,
+      envMapIntensity: 0.2,
+    });
+    const voidDisc = new THREE.Mesh(voidDiscGeo, voidDiscMat);
+    voidDisc.position.y = -0.01;
+    voidDisc.receiveShadow = !isSoftwareGl;
+    const voidRingGeo = new THREE.RingGeometry(15.6, 15.85, 64);
+    voidRingGeo.rotateX(-Math.PI / 2);
+    const voidRingMat = new THREE.MeshBasicMaterial({
+      color: '#e2e8f0',
+      transparent: true,
+      opacity: 0.7,
+      depthWrite: false,
+    });
+    const voidRing = new THREE.Mesh(voidRingGeo, voidRingMat);
+    voidRing.position.y = 0.002;
+    voidFloorGroup.add(voidDisc, voidRing);
+    scene.add(voidFloorGroup);
+
+    const customWorldGroup = new THREE.Group();
+    customWorldGroup.visible = false;
+    scene.add(customWorldGroup);
+    let customWorldMeshes: THREE.Object3D[] = [];
+    let customWorldMaxY = 30;
+    let customWorldName = '';
+
     const activeBuildingColliders: BuildingCollider[][] = tileSlots.map(
       (s) => s.buildingColliders,
     );
@@ -511,9 +631,13 @@ export function FluidWorldCanvas({
       (s) => s.treeColliders,
     );
     const sampleBuildingsAt = (px: number, py: number, pz: number, margin: number) =>
-      sampleCollidersPush(activeBuildingColliders, px, py, pz, margin);
+      appStageRef.current !== 'world' || worldEnvModeRef.current !== 'city'
+        ? null
+        : sampleCollidersPush(activeBuildingColliders, px, py, pz, margin);
     const sampleTreesAt = (px: number, py: number, pz: number, margin: number) =>
-      sampleTreeCollidersPush(activeTreeColliders, px, py, pz, margin);
+      appStageRef.current !== 'world' || worldEnvModeRef.current !== 'city'
+        ? null
+        : sampleTreeCollidersPush(activeTreeColliders, px, py, pz, margin);
     const sampleObstaclesAt = (px: number, py: number, pz: number, margin: number) =>
       sampleBuildingsAt(px, py, pz, margin) || sampleTreesAt(px, py, pz, margin * 0.72);
 
@@ -541,6 +665,16 @@ export function FluidWorldCanvas({
     };
 
     const getTerrainHeight = (wx: number, wz: number): number => {
+      if (appStageRef.current !== 'world') {
+        return 0;
+      }
+      if (worldEnvModeRef.current === 'custom_world') {
+        if (customWorldMeshes.length === 0) return 0;
+        _rayOrigin.set(wx, customWorldMaxY + 14, wz);
+        _groundRaycaster.set(_rayOrigin, _downVec);
+        const hits = _groundRaycaster.intersectObjects(customWorldMeshes, false);
+        return hits.length > 0 ? hits[0].point.y : 0;
+      }
       const sim = simRef.current;
       let localH = 0;
       if (sim.elevationGrid && sim.elevationGrid.length > 0) {
@@ -917,7 +1051,7 @@ export function FluidWorldCanvas({
         });
       };
 
-      if (useEsriSatFallback) {
+      if (useEsriSatFallback || isStaticHostingDetected()) {
         loadEsriTile();
         return;
       }
@@ -1136,7 +1270,7 @@ export function FluidWorldCanvas({
         });
       };
 
-      if (useEsriSatFallback) {
+      if (useEsriSatFallback || isStaticHostingDetected()) {
         loadHiResEsri();
         return;
       }
@@ -1179,6 +1313,7 @@ export function FluidWorldCanvas({
     let activeHiResZ = 99999;
 
     const updateHiResLocalTiles = (playerX: number, playerZ: number, force = false) => {
+      if (!hiResMapEnabledRef.current) return;
       const ix = Math.floor(playerX / hiResMeters);
       const iz = Math.floor(playerZ / hiResMeters);
       const fx = playerX / hiResMeters - ix;
@@ -1236,19 +1371,23 @@ export function FluidWorldCanvas({
           }
         }
       }
-      for (const slot of hiResSlots) {
-        if (slot.hx < 9999) {
-          applyHiResAppearance(slot);
-          buildHiResGeometry(slot, slot.hx, slot.hz);
-          if (isRoad2DModeRef.current && !slot.roadData) {
-            ensureHiResRoadForSlot(slot);
+      if (hiResMapEnabledRef.current) {
+        for (const slot of hiResSlots) {
+          if (slot.hx < 9999) {
+            applyHiResAppearance(slot);
+            buildHiResGeometry(slot, slot.hx, slot.hz);
+            if (isRoad2DModeRef.current && !slot.roadData) {
+              ensureHiResRoadForSlot(slot);
+            }
           }
         }
       }
     };
 
     updateStreamingTiles(0, 0, true);
-    updateHiResLocalTiles(0, 0, true);
+    if (hiResMapEnabledRef.current) {
+      updateHiResLocalTiles(0, 0, true);
+    }
 
     // =========================================================================
     // 1. SMOOTH HYDROVENTURE LIQUID SURFACE + TEARDROP SPLASHES + CHARGE ORB
@@ -1596,6 +1735,18 @@ export function FluidWorldCanvas({
     const pikminManager = new PikminWorldManager(isSoftwareGl);
     scene.add(pikminManager.root);
 
+    const pizzaManager = new PizzaHeroManager(isSoftwareGl);
+    scene.add(pizzaManager.root);
+
+    const knightManager = new TileHopperManager(isSoftwareGl);
+    scene.add(knightManager.root);
+
+    const marioManager = new MarioHeroManager(isSoftwareGl);
+    scene.add(marioManager.root);
+
+    const planeManager = new PlaneHeroManager(isSoftwareGl);
+    scene.add(planeManager.root);
+
     const mysteryBotManager = new MysteryBotManager();
     scene.add(mysteryBotManager.root);
 
@@ -1603,12 +1754,46 @@ export function FluidWorldCanvas({
     scene.add(npcManager.root);
     npcManager.scatterAround(0, 0, getTerrainHeight, sampleBuildingsAt, sampleTreesAt);
 
+    const marioNpcBridge = {
+      onDamageNpc: (hx: number, hz: number, radius: number, damage: number) => {
+        const res = npcManager.damageNear(hx, hz, radius, damage, marioManager.x, marioManager.z);
+        if (res.knockouts > 0) callbacksRef.current.onMoveNotification('Knocked out NPC!');
+        return res.hits > 0;
+      },
+      onCaptureNpc: (cx: number, cz: number, radius: number) =>
+        npcManager.captureNear(cx, cz, radius),
+      onDriveCapturedNpc: (
+        idx: number,
+        modeCtx: ModeUpdateContext,
+        jumpTrig: boolean,
+        sprintHeldArg: boolean,
+      ) => npcManager.driveCapturedNpc(idx, modeCtx, jumpTrig, sprintHeldArg),
+      onReleaseCapture: () => npcManager.releaseCapture(),
+    };
+
+    const pizzaNpcBridge = {
+      onAttackNpc: (hx: number, hz: number, radius: number, damage: number) => {
+        const res = npcManager.damageNear(hx, hz, radius, damage, pizzaManager.x, pizzaManager.z);
+        if (res.knockouts > 0) callbacksRef.current.onMoveNotification("Peppino KO'd an NPC!");
+      },
+      onGrabNpc: (px: number, pz: number, radius: number) =>
+        npcManager.findGrabCandidate(px, pz, radius),
+      onPositionGrabbed: (idx: number, gx: number, gy: number, gz: number, yaw: number) =>
+        npcManager.positionGrabbedNpc(idx, gx, gy, gz, yaw),
+      onThrowGrabbed: (idx: number, vx: number, vy: number, vz: number) =>
+        npcManager.throwGrabbedNpc(idx, vx, vy, vz),
+    };
+
     const syncCharacterVisibility = (charId: PlayableCharacterId) => {
       const isFluidChar = charId === 'water';
       humanManager.root.visible = charId === 'human';
       cartoonManager.root.visible = charId === 'cartoon';
       platformerManager.root.visible = charId === 'platformer';
       pikminManager.root.visible = charId === 'pikmin';
+      pizzaManager.root.visible = charId === 'pizza';
+      knightManager.root.visible = charId === 'knight';
+      marioManager.root.visible = charId === 'mario';
+      planeManager.root.visible = charId === 'plane';
       mysteryBotManager.root.visible = charId === 'mystery';
       if (!isFluidChar) {
         smoothWater.group.visible = false;
@@ -1621,8 +1806,45 @@ export function FluidWorldCanvas({
     };
     syncCharacterVisibility(activeCharacterRef.current);
 
+    const syncStageVisibility = () => {
+      const inWorld = appStageRef.current === 'world';
+      const inCity = inWorld && worldEnvModeRef.current === 'city';
+      const inCustom = inWorld && worldEnvModeRef.current === 'custom_world';
+      terrainGroup.visible = inCity;
+      hiResTerrainGroup.visible = inCity && hiResMapEnabledRef.current;
+      buildingsGroup.visible = inCity;
+      treesGroup.visible = inCity;
+      mountainMesh.visible = inCity;
+      skirtMesh.visible = inCity;
+      nodeObjectsGroup.visible = inCity;
+      npcManager.root.visible = inWorld;
+      customWorldGroup.visible = inCustom;
+      voidFloorGroup.visible = !inWorld;
+      trailLine.visible = inWorld;
+
+      if (!inWorld) {
+        scene.background = _whiteVoidColor;
+        if (scene.fog instanceof THREE.FogExp2) {
+          scene.fog.color.set('#ffffff');
+          scene.fog.density = 0.002;
+        }
+        skyboxHandle.skyDome.visible = false;
+        skyboxHandle.cloudLayer.visible = false;
+      } else {
+        scene.background = null;
+        if (scene.fog instanceof THREE.FogExp2) {
+          scene.fog.color.set('#cfe5f5');
+          scene.fog.density = 0.00055;
+        }
+        skyboxHandle.skyDome.visible = true;
+        skyboxHandle.cloudLayer.visible = true;
+      }
+    };
+    syncStageVisibilityRef.current = syncStageVisibility;
+    syncStageVisibility();
+
     // =========================================================================
-    // FETCH TWO-TIER GOOGLE ELEVATION (LOCAL RELIEF + WIDE 3D MOUNTAINS)
+    // FETCH TWO-TIER ELEVATION (LOCAL RELIEF + WIDE 3D MOUNTAINS, WITH STATIC CORS FALLBACK)
     // =========================================================================
     const loadElevationAt = async (lat: number, lng: number) => {
       const cosLat = Math.max(0.15, Math.cos((lat * Math.PI) / 180));
@@ -1630,9 +1852,9 @@ export function FluidWorldCanvas({
       const wideSpanDeg = 0.075;
 
       try {
-        const [localResp, wideResp, wideSatCanvas] = await Promise.all([
-          fetch(`/api/maps/elevation?lat=${lat}&lng=${lng}&span=${localSpanDeg}&grid=11`),
-          fetch(`/api/maps/elevation?lat=${lat}&lng=${lng}&span=${wideSpanDeg}&grid=17`),
+        const [localPayload, widePayload, wideSatCanvas] = await Promise.all([
+          fetchElevationGridWithFallback(lat, lng, localSpanDeg, 11),
+          fetchElevationGridWithFallback(lat, lng, wideSpanDeg, 17),
           fetchMercatorCompositeCanvas(lat, lng, 14.3, 'esri', 1024),
         ]);
 
@@ -1649,109 +1871,95 @@ export function FluidWorldCanvas({
           mountainMat.needsUpdate = true;
         }
 
-        if (localResp.status === 429 || wideResp.status === 429) {
+        if (localPayload?.quotaExceeded || widePayload?.quotaExceeded) {
           window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
         }
 
-        if (localResp.ok) {
-          const payload = (await localResp.json()) as {
-            gridSize: number;
-            spanDeg: number;
-            elevations: number[];
-          };
-          if (!cancelledLocationFetch && Array.isArray(payload.elevations)) {
-            const gSize = payload.gridSize || 11;
-            const minE = Math.min(...payload.elevations);
-            const maxE = Math.max(...payload.elevations);
-            const range = Math.max(0.5, maxE - minE);
-            const centerElev = sampleGridBilinear(payload.elevations, gSize, 0.5, 0.5);
+        if (localPayload && Array.isArray(localPayload.elevations) && localPayload.elevations.length > 0) {
+          const gSize = localPayload.gridSize || 11;
+          const minE = Math.min(...localPayload.elevations);
+          const maxE = Math.max(...localPayload.elevations);
+          const range = Math.max(0.5, maxE - minE);
+          const centerElev = sampleGridBilinear(localPayload.elevations, gSize, 0.5, 0.5);
 
-            simRef.current.elevationGrid = payload.elevations;
-            simRef.current.elevationGridSize = gSize;
-            simRef.current.elevationSpanMetersLat = (payload.spanDeg || localSpanDeg) * 111320;
-            simRef.current.elevationSpanMetersLng =
-              (payload.spanDeg || localSpanDeg) * 111320 * cosLat;
-            simRef.current.localCenterElev = centerElev;
-            simRef.current.elevationScale = range > 180 ? 180.0 / range : 0.92;
+          simRef.current.elevationGrid = localPayload.elevations;
+          simRef.current.elevationGridSize = gSize;
+          simRef.current.elevationSpanMetersLat = (localPayload.spanDeg || localSpanDeg) * 111320;
+          simRef.current.elevationSpanMetersLng =
+            (localPayload.spanDeg || localSpanDeg) * 111320 * cosLat;
+          simRef.current.localCenterElev = centerElev;
+          simRef.current.elevationScale = range > 180 ? 180.0 / range : 0.92;
 
-            rebuildAllActiveTiles();
-            animatedNodes = buildCompositeFixtures(
-              nodesRef.current,
-              nodeObjectsGroup,
-              getTerrainHeight,
-              isSoftwareGl,
-            );
-          }
+          rebuildAllActiveTiles();
+          animatedNodes = buildCompositeFixtures(
+            nodesRef.current,
+            nodeObjectsGroup,
+            getTerrainHeight,
+            isSoftwareGl,
+          );
         }
 
-        if (wideResp.ok) {
-          const widePayload = (await wideResp.json()) as {
-            gridSize: number;
-            spanDeg: number;
-            elevations: number[];
-          };
-          if (!cancelledLocationFetch && Array.isArray(widePayload.elevations)) {
-            const wSize = widePayload.gridSize || 17;
-            const wSpanLat = (widePayload.spanDeg || wideSpanDeg) * 111320;
-            const wSpanLng = wSpanLat * cosLat;
-            const wCenter = sampleGridBilinear(widePayload.elevations, wSize, 0.5, 0.5);
-            const wMin = Math.min(...widePayload.elevations);
-            const wMax = Math.max(...widePayload.elevations);
-            const wRange = Math.max(1, wMax - wMin);
-            const hasMountainRelief = wRange > 45;
+        if (widePayload && Array.isArray(widePayload.elevations) && widePayload.elevations.length > 0) {
+          const wSize = widePayload.gridSize || 17;
+          const wSpanLat = (widePayload.spanDeg || wideSpanDeg) * 111320;
+          const wSpanLng = wSpanLat * cosLat;
+          const wCenter = sampleGridBilinear(widePayload.elevations, wSize, 0.5, 0.5);
+          const wMin = Math.min(...widePayload.elevations);
+          const wMax = Math.max(...widePayload.elevations);
+          const wRange = Math.max(1, wMax - wMin);
+          const hasMountainRelief = wRange > 45;
 
-            simRef.current.wideElevationGrid = widePayload.elevations;
-            simRef.current.wideGridSize = wSize;
-            simRef.current.wideSpanMetersLat = wSpanLat;
-            simRef.current.wideSpanMetersLng = wSpanLng;
-            simRef.current.wideCenterElev = wCenter;
+          simRef.current.wideElevationGrid = widePayload.elevations;
+          simRef.current.wideGridSize = wSize;
+          simRef.current.wideSpanMetersLat = wSpanLat;
+          simRef.current.wideSpanMetersLng = wSpanLng;
+          simRef.current.wideCenterElev = wCenter;
 
-            const pos = mountainGeo.attributes.position as THREE.BufferAttribute;
-            const col = mountainGeo.attributes.color as THREE.BufferAttribute;
-            const innerHalf = tileMeters * 1.54;
+          const pos = mountainGeo.attributes.position as THREE.BufferAttribute;
+          const col = mountainGeo.attributes.color as THREE.BufferAttribute;
+          const innerHalf = tileMeters * 1.54;
 
-            for (let i = 0; i < pos.count; i++) {
-              const vx = pos.getX(i);
-              const vz = pos.getZ(i);
-              const u = THREE.MathUtils.clamp(vx / wSpanLng + 0.5, 0, 1);
-              const v = THREE.MathUtils.clamp(vz / wSpanLat + 0.5, 0, 1);
-              const elev = sampleGridBilinear(widePayload.elevations, wSize, u, 1 - v);
+          for (let i = 0; i < pos.count; i++) {
+            const vx = pos.getX(i);
+            const vz = pos.getZ(i);
+            const u = THREE.MathUtils.clamp(vx / wSpanLng + 0.5, 0, 1);
+            const v = THREE.MathUtils.clamp(vz / wSpanLat + 0.5, 0, 1);
+            const elev = sampleGridBilinear(widePayload.elevations, wSize, u, 1 - v);
 
-              const rel = elev - wCenter;
-              const radialDist = Math.max(Math.abs(vx), Math.abs(vz));
-              const edgeFade = THREE.MathUtils.smoothstep(
-                radialDist,
-                innerHalf - 8,
-                innerHalf + 26,
-              );
-              // Keep central playable tile footprint cleanly sunken below high-res & macro tiles so zero z-fighting occurs
-              const realMountainY = THREE.MathUtils.clamp(rel * 0.68, -140, 880);
-              const wy =
-                edgeFade < 0.02
-                  ? -28
-                  : THREE.MathUtils.lerp(-26, realMountainY, edgeFade);
-              pos.setY(i, wy);
+            const rel = elev - wCenter;
+            const radialDist = Math.max(Math.abs(vx), Math.abs(vz));
+            const edgeFade = THREE.MathUtils.smoothstep(
+              radialDist,
+              innerHalf - 8,
+              innerHalf + 26,
+            );
+            // Keep central playable tile footprint cleanly sunken below high-res & macro tiles so zero z-fighting occurs
+            const realMountainY = THREE.MathUtils.clamp(rel * 0.68, -140, 880);
+            const wy =
+              edgeFade < 0.02
+                ? -28
+                : THREE.MathUtils.lerp(-26, realMountainY, edgeFade);
+            pos.setY(i, wy);
 
-              // Subtle atmospheric alpine coloration blended cleanly with satellite map texture
-              if (hasMountainRelief) {
-                const altRatio = THREE.MathUtils.clamp(wy / Math.max(120, (wMax - wCenter) * 0.65), 0, 1);
-                const r = THREE.MathUtils.lerp(0.84, altRatio > 0.72 ? 0.96 : 0.78, altRatio);
-                const g = THREE.MathUtils.lerp(0.9, altRatio > 0.72 ? 0.98 : 0.8, altRatio);
-                const b = THREE.MathUtils.lerp(0.82, altRatio > 0.72 ? 1.0 : 0.84, altRatio);
-                col.setXYZ(i, r, g, b);
-              } else {
-                col.setXYZ(i, 0.92, 0.94, 0.92);
-              }
+            // Subtle atmospheric alpine coloration blended cleanly with satellite map texture
+            if (hasMountainRelief) {
+              const altRatio = THREE.MathUtils.clamp(wy / Math.max(120, (wMax - wCenter) * 0.65), 0, 1);
+              const r = THREE.MathUtils.lerp(0.84, altRatio > 0.72 ? 0.96 : 0.78, altRatio);
+              const g = THREE.MathUtils.lerp(0.9, altRatio > 0.72 ? 0.98 : 0.8, altRatio);
+              const b = THREE.MathUtils.lerp(0.82, altRatio > 0.72 ? 1.0 : 0.84, altRatio);
+              col.setXYZ(i, r, g, b);
+            } else {
+              col.setXYZ(i, 0.92, 0.94, 0.92);
             }
-
-            pos.needsUpdate = true;
-            col.needsUpdate = true;
-            mountainGeo.computeVertexNormals();
-            mountainGeo.computeBoundingSphere();
-
-            // Rebuild playable tile edge seams to seamlessly join the surrounding mountains
-            rebuildAllActiveTiles();
           }
+
+          pos.needsUpdate = true;
+          col.needsUpdate = true;
+          mountainGeo.computeVertexNormals();
+          mountainGeo.computeBoundingSphere();
+
+          // Rebuild playable tile edge seams to seamlessly join the surrounding mountains
+          rebuildAllActiveTiles();
         }
       } catch {
         // Procedural hills remain seamless
@@ -1783,6 +1991,7 @@ export function FluidWorldCanvas({
       ) {
         return;
       }
+      soundFX.unlock();
       if (e.code === 'Tab' || e.code === 'KeyM') {
         e.preventDefault();
         callbacksRef.current.onOpenCharacterRing();
@@ -1791,12 +2000,39 @@ export function FluidWorldCanvas({
       keys.add(e.code);
       const charId = simRef.current.characterId;
 
+      if (charId === 'knight' && !e.repeat) {
+        const mappedKey: ScrambleKey | null =
+          e.code === 'KeyW' || e.code === 'ArrowUp'
+            ? 'W'
+            : e.code === 'KeyA' || e.code === 'ArrowLeft'
+              ? 'A'
+              : e.code === 'KeyS' || e.code === 'ArrowDown'
+                ? 'S'
+                : e.code === 'KeyD' || e.code === 'ArrowRight'
+                  ? 'D'
+                  : null;
+        if (mappedKey) {
+          e.preventDefault();
+          soundFX.playFootstep('knight', 0.9);
+          knightManager.handleKeyPress(
+            mappedKey,
+            getTerrainHeight,
+            sampleBuildingsAt,
+            callbacksRef.current.onMoveNotification,
+          );
+          lastTelemetryPush = 0;
+          return;
+        }
+      }
+
       if (e.code === 'Space') {
         e.preventDefault();
         if (charId === 'human') {
           humanManager.jumpOrHandbrake();
+          soundFX.playJump('human');
         } else if (charId === 'cartoon') {
           cartoonManager.boingJump(callbacksRef.current.onMoveNotification);
+          soundFX.playJump('cartoon');
         } else if (charId === 'platformer') {
           platformerManager.jumpOrDoubleJump();
         } else if (charId === 'pikmin') {
@@ -1804,26 +2040,76 @@ export function FluidWorldCanvas({
             simRef.current.cameraYaw,
             callbacksRef.current.onMoveNotification,
           );
+        } else if (charId === 'pizza') {
+          pizzaManager.jumpOrWallKick(callbacksRef.current.onMoveNotification);
+        } else if (charId === 'mario') {
+          marioManager.jumpOrAction(callbacksRef.current.onMoveNotification);
+        } else if (charId === 'plane') {
+          // Pitch up (takeoff / climb) handled continuously via keys.has('Space')
+        } else if (charId === 'knight') {
+          knightManager.triggerShieldBash(callbacksRef.current.onMoveNotification);
+          soundFX.playAction('bash');
         } else if (charId === 'mystery') {
           mysteryBotManager.thrusterBurst(simRef.current.cameraYaw);
+          soundFX.playJump('mystery');
         } else if (charId === 'water' && simRef.current.phase === 'cloud') {
           spawnLightningStrike(sph.summary.cx, sph.summary.cy, sph.summary.cz);
+          soundFX.playAction('slam');
           callbacksRef.current.onMoveNotification('Lightning Strike!');
         } else {
           simRef.current.boostPulse = 1.0;
           const forwardX = -Math.sin(simRef.current.cameraYaw);
           const forwardZ = -Math.cos(simRef.current.cameraYaw);
           sph.pulseBoost(forwardX, forwardZ, simRef.current.phase);
+          if (simRef.current.phase === 'water') {
+            soundFX.playWaterSplash(0.9);
+          } else {
+            soundFX.playJump('water');
+          }
         }
       } else if (e.code === 'KeyF' && charId === 'human') {
         humanManager.toggleVehicle(
           getTerrainHeight,
           callbacksRef.current.onMoveNotification,
         );
+      } else if (e.code === 'KeyG' && charId === 'human') {
+        humanManager.punchFists((hx, hz) => {
+          const r = npcManager.damageNear(hx, hz, 1.9, 1, humanManager.x, humanManager.z);
+          soundFX.playAction('bash');
+          if (r.knockouts > 0) callbacksRef.current.onMoveNotification('Knocked out NPC!');
+        });
+      } else if ((e.code === 'KeyG' || e.code === 'KeyE') && charId === 'plane' && !e.repeat) {
+        planeManager.triggerBarrelRoll(callbacksRef.current.onMoveNotification);
       } else if (e.code === 'KeyF' && charId === 'cartoon') {
-        cartoonManager.malletSlam(callbacksRef.current.onMoveNotification, (sx, sz) =>
-          npcManager.startleNear(sx, sz, 11),
-        );
+        cartoonManager.malletSlam(callbacksRef.current.onMoveNotification, (sx, sz) => {
+          npcManager.startleNear(sx, sz, 11);
+          const r = npcManager.damageNear(sx, sz, 3.6, 2, cartoonManager.x, cartoonManager.z);
+          if (r.knockouts > 0) callbacksRef.current.onMoveNotification('Mallet KO!');
+        });
+        soundFX.playAction('slam');
+      } else if (e.code === 'KeyF' && charId === 'pizza') {
+        pizzaManager.triggerBodySlam(callbacksRef.current.onMoveNotification, pizzaNpcBridge);
+      } else if (e.code === 'KeyG' && charId === 'pizza') {
+        pizzaManager.triggerGrabDash(callbacksRef.current.onMoveNotification, pizzaNpcBridge);
+      } else if (e.code === 'KeyC' && charId === 'pizza' && !e.repeat) {
+        pizzaManager.setSuperJumpHold(true, callbacksRef.current.onMoveNotification);
+      } else if (e.code === 'KeyR' && charId === 'pizza' && !e.repeat) {
+        pizzaManager.triggerUppercut(callbacksRef.current.onMoveNotification, pizzaNpcBridge);
+      } else if (e.code === 'KeyC' && charId === 'mario' && !e.repeat) {
+        marioManager.setCrouch(true, callbacksRef.current.onMoveNotification);
+      } else if (e.code === 'KeyG' && charId === 'mario' && !e.repeat) {
+        marioManager.triggerDive(callbacksRef.current.onMoveNotification);
+      } else if (e.code === 'KeyE' && charId === 'mario' && !e.repeat) {
+        marioManager.throwCappy(true, callbacksRef.current.onMoveNotification);
+      } else if (e.code === 'KeyR' && charId === 'mario' && !e.repeat) {
+        marioManager.triggerSpinThrow(callbacksRef.current.onMoveNotification);
+      } else if (e.code === 'KeyQ' && charId === 'mario' && !e.repeat && marioManager.isCapturing()) {
+        marioManager.uncapture(marioNpcBridge, callbacksRef.current.onMoveNotification);
+      } else if (e.code === 'KeyF' && charId === 'knight') {
+        knightManager.triggerShieldBash(callbacksRef.current.onMoveNotification);
+        soundFX.playAction('bash');
+      } else if (e.code === 'KeyE' && charId === 'pizza') {
+        pizzaManager.triggerTaunt(callbacksRef.current.onMoveNotification);
       } else if (e.code === 'KeyG' && charId === 'platformer') {
         platformerManager.generateTerrainLevel(
           platformerManager.x,
@@ -1833,7 +2119,7 @@ export function FluidWorldCanvas({
           isSoftwareGl,
         );
         callbacksRef.current.onMoveNotification(
-          'Generated terrain-confined Platformer course!',
+          'Started new infinite Platformer course!',
         );
       } else if (
         (e.code === 'ShiftLeft' || e.code === 'ShiftRight') &&
@@ -1844,6 +2130,7 @@ export function FluidWorldCanvas({
         pikminManager.whistleRally(callbacksRef.current.onMoveNotification);
       } else if (e.code === 'KeyL' && charId === 'water' && simRef.current.phase === 'cloud') {
         spawnLightningStrike(sph.summary.cx, sph.summary.cy, sph.summary.cz);
+        soundFX.playAction('slam');
         callbacksRef.current.onMoveNotification('Lightning Strike!');
       } else if (e.code === 'Digit1') {
         callbacksRef.current.onPhaseChange('water', 'Manual Shift');
@@ -1851,13 +2138,20 @@ export function FluidWorldCanvas({
         callbacksRef.current.onPhaseChange('ice', 'Manual Shift');
       } else if (e.code === 'Digit3') {
         callbacksRef.current.onPhaseChange('cloud', 'Manual Shift');
-      } else if (e.code === 'KeyR') {
+      } else if (e.code === 'KeyR' && charId !== 'mario' && charId !== 'pizza') {
         commandRef.current?.resetToWell();
       }
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
       keys.delete(e.code);
+      if (e.code === 'KeyC' && simRef.current.characterId === 'pizza') {
+        pizzaManager.setSuperJumpHold(false, callbacksRef.current.onMoveNotification);
+      } else if (e.code === 'KeyC' && simRef.current.characterId === 'mario') {
+        marioManager.setCrouch(false);
+      } else if (e.code === 'KeyE' && simRef.current.characterId === 'mario') {
+        marioManager.releaseCappyHold();
+      }
     };
 
     const onBlur = () => {
@@ -1865,6 +2159,12 @@ export function FluidWorldCanvas({
       pointerButton = -1;
       simRef.current.holdLeftMouse = false;
       simRef.current.holdActionUi = false;
+      if (simRef.current.characterId === 'pizza') {
+        pizzaManager.setSuperJumpHold(false, callbacksRef.current.onMoveNotification);
+      } else if (simRef.current.characterId === 'mario') {
+        marioManager.setCrouch(false);
+        marioManager.releaseCappyHold();
+      }
     };
 
     const onContextMenu = (e: MouseEvent) => {
@@ -1872,6 +2172,7 @@ export function FluidWorldCanvas({
     };
 
     const onPointerDown = (e: PointerEvent) => {
+      soundFX.unlock();
       pointerButton = e.button;
       pointerDownTime = performance.now();
       pointerDownX = e.clientX;
@@ -1925,17 +2226,28 @@ export function FluidWorldCanvas({
       pointerButton = -1;
       simRef.current.holdLeftMouse = false;
 
-      // Right-click quick tap fires Lightning in Cloud, Whistle Rally in Pikmin, or Mallet Slam in Cartoon
+      // Right-click quick tap fires Lightning in Cloud, Whistle Rally in Pikmin, Body Slam in Pizza, or Mallet Slam in Cartoon
       if (wasRightButton && maxPointerTravel < 6 && heldMs < 240) {
         if (simRef.current.characterId === 'water' && simRef.current.phase === 'cloud') {
           spawnLightningStrike(sph.summary.cx, sph.summary.cy, sph.summary.cz);
+          soundFX.playAction('slam');
           callbacksRef.current.onMoveNotification('Lightning Strike!');
         } else if (simRef.current.characterId === 'pikmin') {
           pikminManager.whistleRally(callbacksRef.current.onMoveNotification);
+        } else if (simRef.current.characterId === 'pizza') {
+          pizzaManager.triggerBodySlam(callbacksRef.current.onMoveNotification, pizzaNpcBridge);
+        } else if (simRef.current.characterId === 'mario') {
+          marioManager.triggerDive(callbacksRef.current.onMoveNotification);
+        } else if (simRef.current.characterId === 'knight') {
+          knightManager.triggerShieldBash(callbacksRef.current.onMoveNotification);
+          soundFX.playAction('bash');
         } else if (simRef.current.characterId === 'cartoon') {
-          cartoonManager.malletSlam(callbacksRef.current.onMoveNotification, (sx, sz) =>
-            npcManager.startleNear(sx, sz, 11),
-          );
+          cartoonManager.malletSlam(callbacksRef.current.onMoveNotification, (sx, sz) => {
+            npcManager.startleNear(sx, sz, 11);
+            const r = npcManager.damageNear(sx, sz, 3.6, 2, cartoonManager.x, cartoonManager.z);
+            if (r.knockouts > 0) callbacksRef.current.onMoveNotification('Mallet KO!');
+          });
+          soundFX.playAction('slam');
         }
         return;
       }
@@ -1949,6 +2261,27 @@ export function FluidWorldCanvas({
           );
           return;
         }
+        if (simRef.current.characterId === 'mario') {
+          marioManager.throwCappy(false, callbacksRef.current.onMoveNotification);
+          return;
+        }
+        if (
+          simRef.current.characterId === 'human' &&
+          npcManager.npcs.some(
+            (n) => n.koTimer <= 0 && Math.hypot(n.x - humanManager.x, n.z - humanManager.z) < 3.0,
+          )
+        ) {
+          humanManager.punchFists((hx, hz) => {
+            const r = npcManager.damageNear(hx, hz, 1.9, 1, humanManager.x, humanManager.z);
+            soundFX.playAction('bash');
+            if (r.knockouts > 0) callbacksRef.current.onMoveNotification('Knocked out NPC!');
+          });
+          return;
+        }
+
+        if (appStageRef.current !== 'world') {
+          return;
+        }
 
         const rect = canvas.getBoundingClientRect();
         _ndc.set(
@@ -1956,12 +2289,15 @@ export function FluidWorldCanvas({
           -((e.clientY - rect.top) / rect.height) * 2 + 1,
         );
         _raycaster.setFromCamera(_ndc, camera);
-        const activeMeshes = tileSlots.map((s) => s.mesh);
-        const hiResMeshes = hiResSlots.filter((s) => s.mesh.visible).map((s) => s.mesh);
-        const hits = _raycaster.intersectObjects(
-          [...activeMeshes, ...hiResMeshes, mountainMesh],
-          false,
-        );
+        const targetMeshes =
+          worldEnvModeRef.current === 'custom_world'
+            ? customWorldMeshes
+            : [
+                ...tileSlots.map((s) => s.mesh),
+                ...hiResSlots.filter((s) => s.mesh.visible).map((s) => s.mesh),
+                mountainMesh,
+              ];
+        const hits = _raycaster.intersectObjects(targetMeshes, false);
         if (hits.length > 0) {
           const hitPt = hits[0].point;
           const hitMountain = hits[0].object === mountainMesh;
@@ -2037,9 +2373,18 @@ export function FluidWorldCanvas({
         platformerManager.generateTerrainLevel(0, 0, getTerrainHeight, sampleBuildingsAt, isSoftwareGl);
       }
       if (sim.characterId === 'pikmin') pikminManager.spawnExpedition(0, 0, getTerrainHeight);
+      if (sim.characterId === 'pizza') pizzaManager.spawnAt(0, 0, getTerrainHeight);
+      if (sim.characterId === 'mario') {
+        npcManager.releaseCapture();
+        marioManager.spawnAt(0, 0, getTerrainHeight);
+      }
+      if (sim.characterId === 'plane') planeManager.spawnAt(0, 0, getTerrainHeight);
+      if (sim.characterId === 'knight') knightManager.spawnAt(0, 0, getTerrainHeight, sampleBuildingsAt);
       if (sim.characterId === 'mystery') mysteryBotManager.spawnAt(0, 0, getTerrainHeight);
       updateStreamingTiles(0, 0, true);
-      updateHiResLocalTiles(0, 0, true);
+      if (hiResMapEnabledRef.current) {
+        updateHiResLocalTiles(0, 0, true);
+      }
       npcManager.scatterAround(0, 0, getTerrainHeight, sampleBuildingsAt, sampleTreesAt);
       void loadElevationAt(newLat, newLng);
       triggerRippleAt(0, 0);
@@ -2089,14 +2434,69 @@ export function FluidWorldCanvas({
       }
     };
 
-    if (isRoad2DModeRef.current) {
+    syncHiResModeRef.current = (enabled: boolean) => {
+      hiResMapEnabledRef.current = enabled;
+      if (!enabled) {
+        for (const hs of hiResSlots) {
+          hs.mesh.visible = false;
+        }
+        activeHiResX = 99999;
+        activeHiResZ = 99999;
+        rebuildMacroUnderHiRes();
+      } else {
+        const cid = simRef.current.characterId;
+        const ax =
+          cid === 'human'
+            ? humanManager.x
+            : cid === 'cartoon'
+              ? cartoonManager.x
+              : cid === 'platformer'
+                ? platformerManager.x
+                : cid === 'pikmin'
+                  ? pikminManager.x
+                  : cid === 'pizza'
+                    ? pizzaManager.x
+                    : cid === 'mario'
+                      ? marioManager.x
+                      : cid === 'knight'
+                        ? knightManager.x
+                        : cid === 'plane'
+                          ? planeManager.x
+                          : cid === 'mystery'
+                            ? mysteryBotManager.x
+                            : sph.summary.cx;
+        const az =
+          cid === 'human'
+            ? humanManager.z
+            : cid === 'cartoon'
+              ? cartoonManager.z
+              : cid === 'platformer'
+                ? platformerManager.z
+                : cid === 'pikmin'
+                  ? pikminManager.z
+                  : cid === 'pizza'
+                    ? pizzaManager.z
+                    : cid === 'mario'
+                      ? marioManager.z
+                      : cid === 'knight'
+                        ? knightManager.z
+                        : cid === 'plane'
+                          ? planeManager.z
+                          : cid === 'mystery'
+                            ? mysteryBotManager.z
+                            : sph.summary.cz;
+        updateHiResLocalTiles(ax, az, true);
+      }
+    };
+
+    if (isRoad2DModeRef.current && appStageRef.current === 'world') {
       void snapCurrentOrCoordToRoad(location.lat, location.lng, 'Spawned on closest road');
     }
 
     // Imperative commands exposed to App / Minimap / Maps 3D
     commandRef.current = {
       resetToWell: () => {
-        if (isRoad2DModeRef.current) {
+        if (isRoad2DModeRef.current && appStageRef.current === 'world' && worldEnvModeRef.current === 'city') {
           const curLl = localToLatLng(
             simRef.current.originLat,
             simRef.current.originLng,
@@ -2108,10 +2508,8 @@ export function FluidWorldCanvas({
           callbacksRef.current.onPhaseChange('water', 'Closest Road Spawn');
           return;
         }
-        const originWell =
-          nodesRef.current.find((n) => n.isStartingWell) || nodesRef.current[0];
-        const wx = originWell ? originWell.x : 0;
-        const wz = originWell ? originWell.z : 0;
+        const wx = 0;
+        const wz = 0;
         sph.spawnAtWell(wx, wz, getTerrainHeight, 'water');
         if (simRef.current.characterId === 'human') humanManager.spawnAround(wx, wz + 1.2, getTerrainHeight);
         if (simRef.current.characterId === 'cartoon') cartoonManager.spawnAt(wx, wz + 1.2, getTerrainHeight);
@@ -2119,6 +2517,15 @@ export function FluidWorldCanvas({
           platformerManager.generateTerrainLevel(wx, wz + 1.2, getTerrainHeight, sampleBuildingsAt, isSoftwareGl);
         }
         if (simRef.current.characterId === 'pikmin') pikminManager.spawnExpedition(wx, wz + 1.2, getTerrainHeight);
+        if (simRef.current.characterId === 'pizza') pizzaManager.spawnAt(wx, wz + 1.2, getTerrainHeight);
+        if (simRef.current.characterId === 'mario') {
+          npcManager.releaseCapture();
+          marioManager.spawnAt(wx, wz + 1.2, getTerrainHeight);
+        }
+        if (simRef.current.characterId === 'knight') {
+          knightManager.spawnAt(wx, wz + 1.2, getTerrainHeight, sampleBuildingsAt);
+        }
+        if (simRef.current.characterId === 'plane') planeManager.spawnAt(wx, wz + 1.2, getTerrainHeight);
         if (simRef.current.characterId === 'mystery') mysteryBotManager.spawnAt(wx, wz + 1.2, getTerrainHeight);
         npcManager.scatterAround(wx, wz, getTerrainHeight, sampleBuildingsAt, sampleTreesAt);
         triggerRippleAt(wx, wz);
@@ -2162,9 +2569,20 @@ export function FluidWorldCanvas({
           platformerManager.generateTerrainLevel(x, z, getTerrainHeight, sampleBuildingsAt, isSoftwareGl);
         }
         if (cid === 'pikmin') pikminManager.spawnExpedition(x, z, getTerrainHeight);
+        if (cid === 'pizza') pizzaManager.spawnAt(x, z, getTerrainHeight);
+        if (cid === 'mario') {
+          npcManager.releaseCapture();
+          marioManager.spawnAt(x, z, getTerrainHeight);
+        }
+        if (cid === 'plane') planeManager.spawnAt(x, z, getTerrainHeight);
+        if (cid === 'knight') knightManager.spawnAt(x, z, getTerrainHeight, sampleBuildingsAt);
         if (cid === 'mystery') mysteryBotManager.spawnAt(x, z, getTerrainHeight);
-        updateStreamingTiles(x, z);
-        updateHiResLocalTiles(x, z);
+        if (appStageRef.current === 'world' && worldEnvModeRef.current === 'city') {
+          updateStreamingTiles(x, z);
+          if (hiResMapEnabledRef.current) {
+            updateHiResLocalTiles(x, z);
+          }
+        }
         npcManager.scatterAround(x, z, getTerrainHeight, sampleBuildingsAt, sampleTreesAt);
         triggerRippleAt(x, z);
         simRef.current.boostPulse = 0.55;
@@ -2203,6 +2621,7 @@ export function FluidWorldCanvas({
       triggerWaterExplosion: () => {
         if (simRef.current.phase !== 'water') return;
         sph.triggerWaterExplosion();
+        soundFX.playWaterSplash(1.6);
         const gy = getTerrainHeight(sph.summary.cx, sph.summary.cz);
         shockwaveMesh.position.set(sph.summary.cx, gy + 0.06, sph.summary.cz);
         shockwaveMesh.scale.setScalar(1);
@@ -2216,6 +2635,7 @@ export function FluidWorldCanvas({
       triggerLightning: () => {
         if (simRef.current.phase !== 'cloud') return;
         spawnLightningStrike(sph.summary.cx, sph.summary.cy, sph.summary.cz);
+        soundFX.playAction('slam');
         callbacksRef.current.onMoveNotification('Lightning Strike!');
       },
       condenseRainToWater: () => {
@@ -2230,11 +2650,15 @@ export function FluidWorldCanvas({
       },
       cartoonBoingJump: () => {
         cartoonManager.boingJump(callbacksRef.current.onMoveNotification);
+        soundFX.playJump('cartoon');
       },
       cartoonMalletSlam: () => {
-        cartoonManager.malletSlam(callbacksRef.current.onMoveNotification, (sx, sz) =>
-          npcManager.startleNear(sx, sz, 11),
-        );
+        cartoonManager.malletSlam(callbacksRef.current.onMoveNotification, (sx, sz) => {
+          npcManager.startleNear(sx, sz, 11);
+          const r = npcManager.damageNear(sx, sz, 3.6, 2, cartoonManager.x, cartoonManager.z);
+          if (r.knockouts > 0) callbacksRef.current.onMoveNotification('Mallet KO!');
+        });
+        soundFX.playAction('slam');
       },
       generatePlatformLevel: () => {
         platformerManager.generateTerrainLevel(
@@ -2244,7 +2668,7 @@ export function FluidWorldCanvas({
           sampleBuildingsAt,
           isSoftwareGl,
         );
-        callbacksRef.current.onMoveNotification('Generated terrain-confined Platformer course!');
+        callbacksRef.current.onMoveNotification('Started new infinite Platformer course!');
       },
       throwPikmin: () => {
         pikminManager.throwPikmin(
@@ -2255,10 +2679,87 @@ export function FluidWorldCanvas({
       whistlePikmin: () => {
         pikminManager.whistleRally(callbacksRef.current.onMoveNotification);
       },
-      loadCustomModelFile: async (file: File) => {
+      pizzaJumpWallKick: () => {
+        pizzaManager.jumpOrWallKick(callbacksRef.current.onMoveNotification);
+      },
+      pizzaGrabDash: () => {
+        pizzaManager.triggerGrabDash(callbacksRef.current.onMoveNotification, pizzaNpcBridge);
+      },
+      pizzaUppercut: () => {
+        pizzaManager.triggerUppercut(callbacksRef.current.onMoveNotification, pizzaNpcBridge);
+      },
+      pizzaSetSuperJumpHold: (held: boolean) => {
+        pizzaManager.setSuperJumpHold(held, callbacksRef.current.onMoveNotification);
+      },
+      pizzaBodySlam: () => {
+        pizzaManager.triggerBodySlam(callbacksRef.current.onMoveNotification, pizzaNpcBridge);
+      },
+      pizzaTaunt: () => {
+        pizzaManager.triggerTaunt(callbacksRef.current.onMoveNotification);
+      },
+      knightKeyPress: (key: ScrambleKey) => {
+        soundFX.playFootstep('knight', 0.9);
+        knightManager.handleKeyPress(
+          key,
+          getTerrainHeight,
+          sampleBuildingsAt,
+          callbacksRef.current.onMoveNotification,
+        );
+        lastTelemetryPush = 0;
+      },
+      knightShieldBash: () => {
+        knightManager.triggerShieldBash(callbacksRef.current.onMoveNotification);
+        soundFX.playAction('bash');
+      },
+      humanPunch: () => {
+        humanManager.punchFists((hx, hz) => {
+          const r = npcManager.damageNear(hx, hz, 1.9, 1, humanManager.x, humanManager.z);
+          soundFX.playAction('bash');
+          if (r.knockouts > 0) callbacksRef.current.onMoveNotification('Knocked out NPC!');
+        });
+      },
+      marioJump: () => {
+        marioManager.jumpOrAction(callbacksRef.current.onMoveNotification);
+      },
+      marioSetCrouch: (held: boolean) => {
+        marioManager.setCrouch(held, callbacksRef.current.onMoveNotification);
+      },
+      marioDive: () => {
+        marioManager.triggerDive(callbacksRef.current.onMoveNotification);
+      },
+      marioThrowCappy: (hold: boolean) => {
+        marioManager.throwCappy(hold, callbacksRef.current.onMoveNotification);
+      },
+      marioReleaseCappy: () => {
+        marioManager.releaseCappyHold();
+      },
+      marioSpinThrow: () => {
+        marioManager.triggerSpinThrow(callbacksRef.current.onMoveNotification);
+      },
+      marioUncapture: () => {
+        marioManager.uncapture(marioNpcBridge, callbacksRef.current.onMoveNotification);
+      },
+      planeBarrelRoll: () => {
+        planeManager.triggerBarrelRoll(callbacksRef.current.onMoveNotification);
+      },
+      planeSetThrottle: (val: number, isDelta = false) => {
+        if (isDelta) {
+          planeManager.adjustThrottle(val);
+        } else {
+          planeManager.setThrottleAbsolute(val);
+        }
+      },
+      planeResetFlight: () => {
+        planeManager.resetLevelFlight(getTerrainHeight);
+        callbacksRef.current.onMoveNotification('Wings Leveled!');
+      },
+      loadCustomModelFile: async (fileOrFiles: File | FileList | File[]) => {
         try {
-          callbacksRef.current.onMoveNotification(`Loading 3D model: ${file.name}...`);
-          const loaded = await loadCustom3DModelFromFile(file);
+          const list =
+            fileOrFiles instanceof File ? [fileOrFiles] : Array.from(fileOrFiles);
+          if (list.length === 0) return;
+          callbacksRef.current.onMoveNotification(`Loading 3D model: ${list[0].name}...`);
+          const loaded = await loadCustom3DModelsFromFiles(list);
           if (cancelledLocationFetch) return;
           mysteryBotManager.setCustomModel(loaded);
           callbacksRef.current.onSelectCharacter('mystery');
@@ -2286,6 +2787,75 @@ export function FluidWorldCanvas({
         mysteryBotManager.clearCustomModel();
         callbacksRef.current.onMoveNotification('Restored Hover Explorer default model');
       },
+      importCustomWorldFile: async (fileOrFiles: File | FileList | File[]) => {
+        try {
+          const list =
+            fileOrFiles instanceof File ? [fileOrFiles] : Array.from(fileOrFiles);
+          if (list.length === 0) return;
+          callbacksRef.current.onMoveNotification(`Importing 3D world: ${list[0].name}...`);
+          const loaded = await loadCustom3DModelsFromFiles(list, 24);
+          if (cancelledLocationFetch) return;
+
+          while (customWorldGroup.children.length > 0) {
+            const c = customWorldGroup.children[0];
+            customWorldGroup.remove(c);
+            disposeObject3DTree(c);
+          }
+          customWorldMeshes = [];
+
+          // Ensure flat horizontal architectural/terrain imports span at least 48m across
+          loaded.object.updateMatrixWorld(true);
+          const initialBox = new THREE.Box3().setFromObject(loaded.object);
+          const spanXZ = Math.max(
+            initialBox.max.x - initialBox.min.x,
+            initialBox.max.z - initialBox.min.z,
+          );
+          if (spanXZ > 0.01 && spanXZ < 46) {
+            const boost = 48 / spanXZ;
+            loaded.object.scale.multiplyScalar(boost);
+            loaded.object.updateMatrixWorld(true);
+          }
+
+          const finalBox = new THREE.Box3().setFromObject(loaded.object);
+          loaded.object.position.y -= finalBox.min.y;
+          loaded.object.updateMatrixWorld(true);
+          const groundedBox = new THREE.Box3().setFromObject(loaded.object);
+          customWorldMaxY = Math.max(12, groundedBox.max.y);
+
+          loaded.object.traverse((obj) => {
+            if (obj instanceof THREE.Mesh) {
+              obj.castShadow = !isSoftwareGl;
+              obj.receiveShadow = !isSoftwareGl;
+              customWorldMeshes.push(obj);
+            }
+          });
+          customWorldGroup.add(loaded.object);
+          customWorldName = loaded.name;
+
+          worldEnvModeRef.current = 'custom_world';
+          appStageRef.current = 'world';
+          syncStageVisibility();
+          commandRef.current?.moveToPosition(0, 0, `Imported Custom World: ${loaded.name}`);
+          lastTelemetryPush = 0;
+        } catch (err: unknown) {
+          callbacksRef.current.onMoveNotification(
+            err instanceof Error ? err.message : 'Failed to parse 3D world file.',
+          );
+        }
+      },
+      clearCustomWorld: () => {
+        while (customWorldGroup.children.length > 0) {
+          const c = customWorldGroup.children[0];
+          customWorldGroup.remove(c);
+          disposeObject3DTree(c);
+        }
+        customWorldMeshes = [];
+        customWorldMaxY = 30;
+        customWorldName = '';
+        worldEnvModeRef.current = 'city';
+        syncStageVisibility();
+        callbacksRef.current.onMoveNotification('Cleared custom 3D world');
+      },
     };
 
     const onResize = () => {
@@ -2305,11 +2875,19 @@ export function FluidWorldCanvas({
     let rafId = 0;
     let prevTime = performance.now();
     let lastTelemetryPush = 0;
+    let lastSplashAudioAt = 0;
+    let strideAudioAccum = 0;
     let lastNodesRef = nodesRef.current;
     const smoothCamPos = new THREE.Vector3(0, 3.2, 5.2);
     const smoothLookAt = new THREE.Vector3(0, 0.3, 0);
 
     const stepAndRender = (now: number) => {
+      // Pause background world simulation & telemetry state churn when Character Select or external overlay is active!
+      if (!isActiveViewRef.current) {
+        prevTime = now;
+        return;
+      }
+
       const dt = Math.min(0.04, Math.max(0.001, (now - prevTime) / 1000));
       prevTime = now;
       const elapsedSec = now * 0.001;
@@ -2320,6 +2898,9 @@ export function FluidWorldCanvas({
       if (sim.characterId !== activeCharacterRef.current) {
         const prevChar = sim.characterId;
         const nextChar = activeCharacterRef.current;
+        if (prevChar === 'mario' && marioManager.isCapturing()) {
+          marioManager.uncapture(marioNpcBridge);
+        }
         const curX =
           prevChar === 'human'
             ? humanManager.x
@@ -2329,9 +2910,17 @@ export function FluidWorldCanvas({
                 ? platformerManager.x
                 : prevChar === 'pikmin'
                   ? pikminManager.x
-                  : prevChar === 'mystery'
-                    ? mysteryBotManager.x
-                    : sph.summary.cx;
+                  : prevChar === 'pizza'
+                    ? pizzaManager.x
+                    : prevChar === 'mario'
+                      ? marioManager.x
+                      : prevChar === 'knight'
+                        ? knightManager.x
+                        : prevChar === 'plane'
+                          ? planeManager.x
+                          : prevChar === 'mystery'
+                            ? mysteryBotManager.x
+                            : sph.summary.cx;
         const curZ =
           prevChar === 'human'
             ? humanManager.z
@@ -2341,11 +2930,20 @@ export function FluidWorldCanvas({
                 ? platformerManager.z
                 : prevChar === 'pikmin'
                   ? pikminManager.z
-                  : prevChar === 'mystery'
-                    ? mysteryBotManager.z
-                    : sph.summary.cz;
+                  : prevChar === 'pizza'
+                    ? pizzaManager.z
+                    : prevChar === 'mario'
+                      ? marioManager.z
+                      : prevChar === 'knight'
+                        ? knightManager.z
+                        : prevChar === 'plane'
+                          ? planeManager.z
+                          : prevChar === 'mystery'
+                            ? mysteryBotManager.z
+                            : sph.summary.cz;
 
         sim.characterId = nextChar;
+        strideAudioAccum = 0;
         syncCharacterVisibility(nextChar);
 
         if (nextChar === 'water') {
@@ -2365,6 +2963,14 @@ export function FluidWorldCanvas({
           );
         } else if (nextChar === 'pikmin') {
           pikminManager.spawnExpedition(curX, curZ, getTerrainHeight);
+        } else if (nextChar === 'pizza') {
+          pizzaManager.spawnAt(curX, curZ, getTerrainHeight);
+        } else if (nextChar === 'mario') {
+          marioManager.spawnAt(curX, curZ, getTerrainHeight);
+        } else if (nextChar === 'plane') {
+          planeManager.spawnAt(curX, curZ, getTerrainHeight);
+        } else if (nextChar === 'knight') {
+          knightManager.spawnAt(curX, curZ, getTerrainHeight, sampleBuildingsAt);
         } else if (nextChar === 'mystery') {
           mysteryBotManager.spawnAt(curX, curZ, getTerrainHeight);
         }
@@ -2389,12 +2995,25 @@ export function FluidWorldCanvas({
 
       let moveForward = 0;
       let moveRight = 0;
-      if (keys.has('KeyW') || keys.has('ArrowUp')) moveForward += 1;
-      if (keys.has('KeyS') || keys.has('ArrowDown')) moveForward -= 1;
-      if (keys.has('KeyD') || keys.has('ArrowRight')) moveRight += 1;
-      if (keys.has('KeyA') || keys.has('ArrowLeft')) moveRight -= 1;
-      if (keys.has('KeyQ')) sim.cameraYaw += 1.9 * dt;
-      if (keys.has('KeyE') && sim.characterId !== 'pikmin') sim.cameraYaw -= 1.9 * dt;
+      const inTitleStage = appStageRef.current === 'title';
+      if (!inTitleStage) {
+        if (keys.has('KeyW') || keys.has('ArrowUp')) moveForward += 1;
+        if (keys.has('KeyS') || keys.has('ArrowDown')) moveForward -= 1;
+        if (keys.has('KeyD') || keys.has('ArrowRight')) moveRight += 1;
+        if (keys.has('KeyA') || keys.has('ArrowLeft')) moveRight -= 1;
+      }
+      if (keys.has('KeyQ') && !(sim.characterId === 'mario' && marioManager.isCapturing())) {
+        sim.cameraYaw += 1.9 * dt;
+      }
+      if (
+        keys.has('KeyE') &&
+        sim.characterId !== 'pikmin' &&
+        sim.characterId !== 'pizza' &&
+        sim.characterId !== 'mario' &&
+        sim.characterId !== 'plane'
+      ) {
+        sim.cameraYaw -= 1.9 * dt;
+      }
 
       const sprintHeld =
         keys.has('ShiftLeft') || keys.has('ShiftRight') || sim.holdActionUi;
@@ -2439,7 +3058,7 @@ export function FluidWorldCanvas({
       let modeExtra: ModeStateSummary | null = null;
 
       if (isFluidCharacter) {
-        const { summary, explodedThisFrame } = sph.step(
+        const { summary, explodedThisFrame, landedSplash } = sph.step(
           dt,
           sim.phase,
           wishX,
@@ -2458,7 +3077,13 @@ export function FluidWorldCanvas({
         actorVz = summary.vz;
         actorSpeed = summary.speed;
 
+        if (landedSplash > 0.25 && elapsedSec - lastSplashAudioAt > 0.16) {
+          lastSplashAudioAt = elapsedSec;
+          soundFX.playWaterSplash(landedSplash);
+        }
+
         if (explodedThisFrame) {
+          soundFX.playWaterSplash(1.6);
           const gy = getTerrainHeight(summary.cx, summary.cz);
           shockwaveMesh.position.set(summary.cx, gy + 0.06, summary.cz);
           shockwaveMesh.scale.setScalar(1);
@@ -2508,7 +3133,11 @@ export function FluidWorldCanvas({
             onNotify: callbacksRef.current.onMoveNotification,
           },
           sprintHeld,
-          (sx, sz) => npcManager.startleNear(sx, sz, 11),
+          (sx, sz) => {
+            npcManager.startleNear(sx, sz, 11);
+            const r = npcManager.damageNear(sx, sz, 3.6, 2, cartoonManager.x, cartoonManager.z);
+            if (r.knockouts > 0) callbacksRef.current.onMoveNotification('Mallet KO!');
+          },
         );
         actorX = modeExtra.x;
         actorY = modeExtra.y;
@@ -2535,17 +3164,115 @@ export function FluidWorldCanvas({
         actorVz = modeExtra.vz;
         actorSpeed = modeExtra.speed;
       } else if (sim.characterId === 'pikmin') {
-        modeExtra = pikminManager.step({
-          dt,
-          elapsedSec,
-          wishX,
-          wishZ,
-          cameraYaw: sim.cameraYaw,
-          getTerrainHeight,
-          sampleBuildings: sampleBuildingsAt,
-          sampleTrees: sampleTreesAt,
-          onNotify: callbacksRef.current.onMoveNotification,
-        });
+        modeExtra = pikminManager.step(
+          {
+            dt,
+            elapsedSec,
+            wishX,
+            wishZ,
+            cameraYaw: sim.cameraYaw,
+            getTerrainHeight,
+            sampleBuildings: sampleBuildingsAt,
+            sampleTrees: sampleTreesAt,
+            onNotify: callbacksRef.current.onMoveNotification,
+          },
+          (px, pz) => {
+            const r = npcManager.damageNear(px, pz, 1.35, 1, pikminManager.x, pikminManager.z);
+            if (r.knockouts > 0) callbacksRef.current.onMoveNotification('Pikmin swarm KO!');
+            return r.hits > 0;
+          },
+        );
+        actorX = modeExtra.x;
+        actorY = modeExtra.y;
+        actorZ = modeExtra.z;
+        actorVx = modeExtra.vx;
+        actorVz = modeExtra.vz;
+        actorSpeed = modeExtra.speed;
+      } else if (sim.characterId === 'pizza') {
+        modeExtra = pizzaManager.step(
+          {
+            dt,
+            elapsedSec,
+            wishX,
+            wishZ,
+            cameraYaw: sim.cameraYaw,
+            getTerrainHeight,
+            sampleBuildings: sampleBuildingsAt,
+            sampleTrees: sampleTreesAt,
+            onNotify: callbacksRef.current.onMoveNotification,
+          },
+          sprintHeld,
+          (sx, sz) => npcManager.startleNear(sx, sz, 10),
+          pizzaNpcBridge,
+        );
+        actorX = modeExtra.x;
+        actorY = modeExtra.y;
+        actorZ = modeExtra.z;
+        actorVx = modeExtra.vx;
+        actorVz = modeExtra.vz;
+        actorSpeed = modeExtra.speed;
+      } else if (sim.characterId === 'mario') {
+        modeExtra = marioManager.step(
+          {
+            dt,
+            elapsedSec,
+            wishX,
+            wishZ,
+            cameraYaw: sim.cameraYaw,
+            getTerrainHeight,
+            sampleBuildings: sampleBuildingsAt,
+            sampleTrees: sampleTreesAt,
+            onNotify: callbacksRef.current.onMoveNotification,
+          },
+          sprintHeld,
+          marioNpcBridge,
+        );
+        actorX = modeExtra.x;
+        actorY = modeExtra.y;
+        actorZ = modeExtra.z;
+        actorVx = modeExtra.vx;
+        actorVz = modeExtra.vz;
+        actorSpeed = modeExtra.speed;
+      } else if (sim.characterId === 'knight') {
+        modeExtra = knightManager.step(
+          {
+            dt,
+            elapsedSec,
+            wishX,
+            wishZ,
+            cameraYaw: sim.cameraYaw,
+            getTerrainHeight,
+            sampleBuildings: sampleBuildingsAt,
+            sampleTrees: sampleTreesAt,
+            onNotify: callbacksRef.current.onMoveNotification,
+          },
+          (sx, sz) => npcManager.startleNear(sx, sz, 9),
+        );
+        actorX = modeExtra.x;
+        actorY = modeExtra.y;
+        actorZ = modeExtra.z;
+        actorVx = modeExtra.vx;
+        actorVz = modeExtra.vz;
+        actorSpeed = modeExtra.speed;
+      } else if (sim.characterId === 'plane') {
+        modeExtra = planeManager.step(
+          {
+            dt,
+            elapsedSec,
+            wishX,
+            wishZ,
+            cameraYaw: sim.cameraYaw,
+            getTerrainHeight,
+            sampleBuildings: sampleBuildingsAt,
+            sampleTrees: sampleTreesAt,
+            onNotify: callbacksRef.current.onMoveNotification,
+          },
+          moveForward,
+          moveRight,
+          keys.has('Space'),
+          keys.has('KeyC') || keys.has('KeyF'),
+          sprintHeld,
+        );
         actorX = modeExtra.x;
         actorY = modeExtra.y;
         actorZ = modeExtra.z;
@@ -2575,16 +3302,51 @@ export function FluidWorldCanvas({
         actorSpeed = modeExtra.speed;
       }
 
-      // Autonomous city pedestrians walking sidewalks & dodging traffic
-      npcManager.step(
-        dt,
-        actorX,
-        actorZ,
-        getTerrainHeight,
-        sampleBuildingsAt,
-        sampleTreesAt,
-        humanManager.getVehicleHazards(),
+      // Procedural water loop + prop plane loop + filtered-noise footsteps for non-vehicle ground walkers
+      soundFX.updateWaterLoop(
+        isActiveViewRef.current && isFluidCharacter,
+        sim.phase,
+        actorSpeed,
+        sph.compressionCharge,
       );
+      soundFX.updatePlaneLoop(
+        isActiveViewRef.current && sim.characterId === 'plane',
+        planeManager.throttle,
+        planeManager.airspeed,
+      );
+      if (
+        isActiveViewRef.current &&
+        (sim.characterId === 'human' ||
+          sim.characterId === 'cartoon' ||
+          sim.characterId === 'mystery' ||
+          (sim.characterId === 'mario' && marioManager.grounded && !marioManager.isCapturing())) &&
+        !modeExtra?.inVehicle
+      ) {
+        if (actorSpeed > 0.75) {
+          strideAudioAccum += actorSpeed * dt;
+          const stepLen = sim.characterId === 'cartoon' ? 1.8 : 1.45;
+          if (strideAudioAccum >= stepLen) {
+            strideAudioAccum = 0;
+            soundFX.playFootstep(
+              sim.characterId === 'mario' ? 'platformer' : sim.characterId,
+              Math.min(1.25, 0.75 + actorSpeed * 0.05),
+            );
+          }
+        }
+      }
+
+      // Autonomous city pedestrians walking sidewalks & dodging traffic (only active in World stage)
+      if (appStageRef.current === 'world') {
+        npcManager.step(
+          dt,
+          actorX,
+          actorZ,
+          getTerrainHeight,
+          sampleBuildingsAt,
+          sampleTreesAt,
+          humanManager.getVehicleHazards(),
+        );
+      }
 
       // Cloud Rain-into-Water mechanic
       if (isCloudRainHeld) {
@@ -2629,11 +3391,17 @@ export function FluidWorldCanvas({
         rainPoolMesh.visible = false;
       }
 
-      // Stream infinite Google Maps terrain tiles + high-res 2x2 near-player patch
-      updateStreamingTiles(actorX, actorZ);
-      updateHiResLocalTiles(actorX, actorZ);
-      skirtMesh.position.x = actorX;
-      skirtMesh.position.z = actorZ;
+      // Stream infinite Google Maps terrain tiles + optional high-res 2x2 near-player patch (city world only)
+      if (appStageRef.current === 'world' && worldEnvModeRef.current === 'city') {
+        updateStreamingTiles(actorX, actorZ);
+        if (hiResMapEnabledRef.current) {
+          updateHiResLocalTiles(actorX, actorZ);
+        }
+        skirtMesh.position.x = actorX;
+        skirtMesh.position.z = actorZ;
+      } else if (appStageRef.current !== 'world') {
+        voidFloorGroup.position.set(actorX, 0, actorZ);
+      }
 
       if (actorSpeed > 0.2) {
         sim.headingRad = Math.atan2(actorVx, actorVz);
@@ -2643,7 +3411,143 @@ export function FluidWorldCanvas({
       sim.temperatureC += (targetTemp - sim.temperatureC) * Math.min(1, dt * 2.8);
       sim.boostPulse = Math.max(0, sim.boostPulse - dt * 1.8);
 
-      skyboxHandle.update(elapsedSec);
+      const curLl = localToLatLng(sim.originLat, sim.originLng, actorX, actorZ);
+      multiplayerManager.updateInterpolation(dt);
+      multiplayerManager.sendState(
+        actorX,
+        actorY,
+        actorZ,
+        curLl.lat,
+        curLl.lng,
+        sim.headingRad,
+        actorSpeed > 0.4 ? 'moving' : 'idle',
+        activeCharacter,
+      );
+
+      const activeRemoteIds = new Set<string>();
+      for (const p of multiplayerManager.players.values()) {
+        activeRemoteIds.add(p.id);
+        let rm = remoteMeshes.get(p.id);
+        if (!rm || rm.charType !== p.character) {
+          if (rm) {
+            remotePlayersGroup.remove(rm.group);
+            rm.labelSprite.material.map?.dispose();
+            rm.labelSprite.material.dispose();
+          }
+          const g = new THREE.Group();
+          const isMario = p.character === 'mario';
+          const isPizza = p.character === 'pizza';
+          const isPikmin = p.character === 'pikmin';
+          const isKnight = p.character === 'knight';
+
+          const primaryCol = isMario ? '#dc2626' : isPizza ? '#f97316' : isPikmin ? '#facc15' : isKnight ? '#3b82f6' : '#0ea5e9';
+          const bodyGeo = new THREE.CapsuleGeometry(0.38, 0.9, 4, 8);
+          const bodyMat = new THREE.MeshStandardMaterial({
+            color: primaryCol,
+            roughness: 0.45,
+          });
+          const bodyMesh = new THREE.Mesh(bodyGeo, bodyMat);
+          bodyMesh.position.y = 0.85;
+          g.add(bodyMesh);
+
+          const headGeo = new THREE.SphereGeometry(isPikmin ? 0.38 : 0.3, 12, 12);
+          const headMat = new THREE.MeshStandardMaterial({
+            color: isPikmin ? '#ffffff' : '#fde047',
+            transparent: isPikmin,
+            opacity: isPikmin ? 0.75 : 1.0,
+            roughness: 0.2,
+          });
+          const headMesh = new THREE.Mesh(headGeo, headMat);
+          headMesh.position.y = isPikmin ? 1.5 : 1.45;
+          g.add(headMesh);
+
+          if (isPikmin) {
+            const stalkGeo = new THREE.CylinderGeometry(0.02, 0.02, 0.5, 6);
+            const stalkMat = new THREE.MeshBasicMaterial({ color: '#22c55e' });
+            const stalk = new THREE.Mesh(stalkGeo, stalkMat);
+            stalk.position.set(0, 1.85, 0);
+            g.add(stalk);
+            const bulbGeo = new THREE.SphereGeometry(0.12, 8, 8);
+            const bulbMat = new THREE.MeshBasicMaterial({ color: '#ec4899' });
+            const bulb = new THREE.Mesh(bulbGeo, bulbMat);
+            bulb.position.set(0, 2.1, 0);
+            g.add(bulb);
+          } else if (isMario) {
+            const capGeo = new THREE.SphereGeometry(0.25, 10, 10, 0, Math.PI * 2, 0, Math.PI * 0.6);
+            const capMat = new THREE.MeshStandardMaterial({ color: '#dc2626' });
+            const cap = new THREE.Mesh(capGeo, capMat);
+            cap.position.set(0, 1.6, 0);
+            g.add(cap);
+          } else if (isPizza) {
+            const hatGeo = new THREE.CylinderGeometry(0.28, 0.32, 0.3, 8);
+            const hatMat = new THREE.MeshStandardMaterial({ color: '#ffffff' });
+            const hat = new THREE.Mesh(hatGeo, hatMat);
+            hat.position.set(0, 1.68, 0);
+            g.add(hat);
+          }
+
+          const canvas = document.createElement('canvas');
+          canvas.width = 256;
+          canvas.height = 64;
+          const ctx = canvas.getContext('2d');
+          if (ctx) {
+            ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
+            ctx.fillRect(0, 0, 256, 64);
+            ctx.fillStyle = '#ffffff';
+            ctx.font = 'bold 22px sans-serif';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(`${p.name} [${p.character}]`, 128, 32);
+          }
+          const tex = new THREE.CanvasTexture(canvas);
+          const spriteMat = new THREE.SpriteMaterial({
+            map: tex,
+            depthWrite: false,
+          });
+          const sprite = new THREE.Sprite(spriteMat);
+          sprite.position.y = 2.4;
+          sprite.scale.set(2.4, 0.6, 1);
+          g.add(sprite);
+
+          remotePlayersGroup.add(g);
+          rm = { group: g, labelSprite: sprite, charType: p.character };
+          remoteMeshes.set(p.id, rm);
+        }
+        const localPos = latLngToLocal(sim.originLat, sim.originLng, p.lat, p.lng);
+        rm.group.position.set(localPos.x, p.y, localPos.z);
+        rm.group.rotation.y = p.rotY;
+      }
+
+      for (const [id, rm] of remoteMeshes.entries()) {
+        if (!activeRemoteIds.has(id)) {
+          remotePlayersGroup.remove(rm.group);
+          rm.labelSprite.material.map?.dispose();
+          rm.labelSprite.material.dispose();
+          remoteMeshes.delete(id);
+        }
+      }
+
+      if (autoDayNightRef.current && appStageRef.current === 'world') {
+        simDayHoursRef.current = (simDayHoursRef.current + dt * 0.45) % 24;
+      }
+      const { nightFactor } = skyboxHandle.update(
+        elapsedSec,
+        simDayHoursRef.current,
+        appStageRef.current === 'world',
+        camera.position,
+        sunLight,
+        hemiLight,
+        rimLight,
+      );
+      setBuildingsNightFactor(nightFactor);
+      humanManager.setNightFactor(nightFactor);
+      if (appStageRef.current === 'world') {
+        skirtMat.color.setRGB(
+          THREE.MathUtils.lerp(isRoad2DModeRef.current ? 0.17 : 0.35, 0.05, nightFactor),
+          THREE.MathUtils.lerp(isRoad2DModeRef.current ? 0.37 : 0.41, 0.08, nightFactor),
+          THREE.MathUtils.lerp(isRoad2DModeRef.current ? 0.19 : 0.38, 0.15, nightFactor),
+        );
+      }
 
       // Animate lightning flash decay
       if (sim.lightningAge < 0.3) {
@@ -2774,7 +3678,15 @@ export function FluidWorldCanvas({
                 ? '#a855f7'
                 : sim.characterId === 'pikmin'
                   ? '#84cc16'
-                  : '#38bdf8',
+                  : sim.characterId === 'pizza'
+                    ? '#f97316'
+                    : sim.characterId === 'mario'
+                      ? '#dc2626'
+                      : sim.characterId === 'plane'
+                        ? '#ef4444'
+                        : sim.characterId === 'knight'
+                          ? '#ef4444'
+                          : '#38bdf8',
         );
       }
 
@@ -2809,46 +3721,78 @@ export function FluidWorldCanvas({
       }
 
       // Update 3D trail ribbon & Google Maps trail
-      _vec3A.set(actorX, actorY, actorZ);
-      if (_vec3A.distanceTo(lastTrailSample) > 0.65) {
-        lastTrailSample.copy(_vec3A);
-        if (trailCount < trailMax) {
-          trailPoints[trailCount * 3] = actorX;
-          trailPoints[trailCount * 3 + 1] = actorY + 0.04;
-          trailPoints[trailCount * 3 + 2] = actorZ;
-          trailCount++;
-        } else {
-          trailPoints.copyWithin(0, 3);
-          trailPoints[(trailMax - 1) * 3] = actorX;
-          trailPoints[(trailMax - 1) * 3 + 1] = actorY + 0.04;
-          trailPoints[(trailMax - 1) * 3 + 2] = actorZ;
-        }
-        trailGeo.setDrawRange(0, trailCount);
-        trailGeo.attributes.position.needsUpdate = true;
+      if (appStageRef.current === 'world') {
+        _vec3A.set(actorX, actorY, actorZ);
+        if (_vec3A.distanceTo(lastTrailSample) > 0.65) {
+          lastTrailSample.copy(_vec3A);
+          if (trailCount < trailMax) {
+            trailPoints[trailCount * 3] = actorX;
+            trailPoints[trailCount * 3 + 1] = actorY + 0.04;
+            trailPoints[trailCount * 3 + 2] = actorZ;
+            trailCount++;
+          } else {
+            trailPoints.copyWithin(0, 3);
+            trailPoints[(trailMax - 1) * 3] = actorX;
+            trailPoints[(trailMax - 1) * 3 + 1] = actorY + 0.04;
+            trailPoints[(trailMax - 1) * 3 + 2] = actorZ;
+          }
+          trailGeo.setDrawRange(0, trailCount);
+          trailGeo.attributes.position.needsUpdate = true;
 
-        const ll = localToLatLng(sim.originLat, sim.originLng, actorX, actorZ);
-        callbacksRef.current.onTrailPoint({
-          lat: ll.lat,
-          lng: ll.lng,
-          altitude: actorY,
-        });
+          const ll = localToLatLng(sim.originLat, sim.originLng, actorX, actorZ);
+          callbacksRef.current.onTrailPoint({
+            lat: ll.lat,
+            lng: ll.lng,
+            altitude: actorY,
+          });
+        }
       }
 
-      // Smooth adjustable zoom camera tracking active actor — adapts comfortably for cars/platformer/pikmin/cartoon too
+      // Smooth adjustable zoom camera tracking active actor — adapts comfortably for cars/plane/platformer/pikmin/cartoon/mario too
+      if (inTitleStage) {
+        sim.cameraYaw += dt * 0.35;
+      } else if (sim.characterId === 'plane' && pointerButton === -1) {
+        const desiredTailYaw = planeManager.yaw + Math.PI;
+        let diff = desiredTailYaw - sim.cameraYaw;
+        while (diff > Math.PI) diff -= Math.PI * 2;
+        while (diff < -Math.PI) diff += Math.PI * 2;
+        sim.cameraYaw += diff * Math.min(1, dt * 3.8);
+      }
       sim.cameraDistance +=
         (sim.targetCameraDistance - sim.cameraDistance) * Math.min(1, dt * 8.5);
-      const minModeDist = modeExtra?.inVehicle
-        ? Math.max(sim.cameraDistance, 6.8)
-        : !isFluidCharacter
-          ? Math.max(sim.cameraDistance, 3.0)
-          : sim.cameraDistance;
+      const minModeDist =
+        sim.characterId === 'plane'
+          ? Math.max(sim.cameraDistance, 7.6)
+          : modeExtra?.inVehicle
+            ? Math.max(sim.cameraDistance, 6.8)
+            : inTitleStage
+              ? 3.8
+              : !isFluidCharacter
+                ? Math.max(sim.cameraDistance, 3.0)
+                : sim.cameraDistance;
       const targetPitch =
-        cameraAngleRef.current === 'overhead' ? 1.46 : sim.cameraPitch;
+        cameraAngleRef.current === 'overhead'
+          ? 1.46
+          : inTitleStage
+            ? 0.22
+            : sim.characterId === 'plane' && pointerButton === -1
+              ? THREE.MathUtils.clamp(0.2 - planeManager.pitch * 0.55, 0.04, 0.65)
+              : sim.cameraPitch;
       sim.activePitch += (targetPitch - sim.activePitch) * Math.min(1, dt * 8.5);
       const effectivePitch = sim.activePitch;
 
-      const camVertBias = !isFluidCharacter && !modeExtra?.inVehicle ? 0.22 : 0.45;
-      const lookVertBias = !isFluidCharacter && !modeExtra?.inVehicle ? 0.35 : 0.25;
+      const camVertBias =
+        sim.characterId === 'plane'
+          ? 0.65
+          : !isFluidCharacter && !modeExtra?.inVehicle
+            ? 0.22
+            : 0.45;
+      const lookVertBias =
+        sim.characterId === 'plane'
+          ? 0.15
+          : !isFluidCharacter && !modeExtra?.inVehicle
+            ? 0.35
+            : 0.25;
 
       _vec3A.set(
         actorX + Math.sin(sim.cameraYaw) * Math.cos(effectivePitch) * minModeDist,
@@ -2863,15 +3807,13 @@ export function FluidWorldCanvas({
       camera.position.copy(smoothCamPos);
       camera.lookAt(smoothLookAt);
 
-      const targetFov = 48 + Math.min(8, actorSpeed * 0.45) + sim.boostPulse * 4.0;
+      const targetFov = 48 + Math.min(14, actorSpeed * 0.42) + sim.boostPulse * 4.0;
       if (Math.abs(camera.fov - targetFov) > 0.08) {
         camera.fov += (targetFov - camera.fov) * 0.14;
         camera.updateProjectionMatrix();
       }
 
-      if (isActiveViewRef.current) {
-        renderer.render(scene, camera);
-      }
+      renderer.render(scene, camera);
 
       if (now - lastTelemetryPush > 90) {
         lastTelemetryPush = now;
@@ -2910,15 +3852,36 @@ export function FluidWorldCanvas({
           humanPosture: modeExtra?.humanPosture,
           cartoonState: modeExtra?.cartoonState,
           npcCount: npcManager.npcs.length,
+          npcKnockouts: npcManager.totalKnockouts,
           pikminCount: modeExtra?.pikminCount,
           pikminCarried: modeExtra?.pikminCarried,
           shipPartsCollected: modeExtra?.shipPartsCollected,
           totalShipParts: modeExtra?.totalShipParts,
           platformCoins: modeExtra?.platformCoins,
           platformTotalCoins: modeExtra?.platformTotalCoins,
+          platformStreak: modeExtra?.platformStreak,
           platformLevelActive: modeExtra?.platformLevelActive,
           platformGoalReached: modeExtra?.platformGoalReached,
+          pizzaMachTier: modeExtra?.pizzaMachTier,
+          pizzaWallClimbing: modeExtra?.pizzaWallClimbing,
+          pizzaDrifting: modeExtra?.pizzaDrifting,
+          knightTilesHopped: modeExtra?.knightTilesHopped,
+          knightCombo: modeExtra?.knightCombo,
+          knightCoins: modeExtra?.knightCoins,
+          knightCompass: modeExtra?.knightCompass,
+          marioJumpCombo: modeExtra?.marioJumpCombo,
+          marioCapturedNpc: modeExtra?.marioCapturedNpc,
+          marioCappyOut: modeExtra?.marioCappyOut,
+          planeAirspeed: modeExtra?.planeAirspeed,
+          planeThrottle: modeExtra?.planeThrottle,
+          planeAltitudeAgl: modeExtra?.planeAltitudeAgl,
+          planePitchDeg: modeExtra?.planePitchDeg,
+          planeRollDeg: modeExtra?.planeRollDeg,
+          planeGrounded: modeExtra?.planeGrounded,
+          planeStalling: modeExtra?.planeStalling,
+          dayNightHours: simDayHoursRef.current,
           customModelName: mysteryBotManager.customModelName,
+          customWorldName: customWorldName || undefined,
         });
       }
     };
@@ -2932,7 +3895,11 @@ export function FluidWorldCanvas({
 
     return () => {
       cancelledLocationFetch = true;
+      soundFX.updateWaterLoop(false, 'water', 0, 0);
+      soundFX.updatePlaneLoop(false, 0, 0);
       syncRoadModeRef.current = null;
+      syncHiResModeRef.current = null;
+      syncStageVisibilityRef.current = null;
       cancelAnimationFrame(rafId);
       resizeObs.disconnect();
       window.removeEventListener('keydown', onKeyDown);
@@ -2964,12 +3931,25 @@ export function FluidWorldCanvas({
         clearSlotBuildings(slot);
         clearSlotTrees(slot);
       });
+      while (customWorldGroup.children.length > 0) {
+        const c = customWorldGroup.children[0];
+        customWorldGroup.remove(c);
+        disposeObject3DTree(c);
+      }
+      voidDiscGeo.dispose();
+      voidDiscMat.dispose();
+      voidRingGeo.dispose();
+      voidRingMat.dispose();
       smoothWater.dispose();
       humanManager.dispose();
       cartoonManager.dispose();
       npcManager.dispose();
       platformerManager.dispose();
       pikminManager.dispose();
+      pizzaManager.dispose();
+      marioManager.dispose();
+      planeManager.dispose();
+      knightManager.dispose();
       mysteryBotManager.dispose();
       if (mountainTex) mountainTex.dispose();
       mountainGeo.dispose();
@@ -2985,8 +3965,10 @@ export function FluidWorldCanvas({
 
   if (webglError) {
     return (
-      <div className="flex h-full w-full flex-col items-center justify-center bg-slate-950 p-6 text-center">
-        <p className="max-w-md text-sm text-slate-300">{webglError}</p>
+      <div className="app-surface flex h-full w-full flex-col items-center justify-center p-6 text-center">
+        <div className="tomodachi-box max-w-md px-5 py-4">
+          <p className="app-text-main text-sm font-medium">{webglError}</p>
+        </div>
       </div>
     );
   }

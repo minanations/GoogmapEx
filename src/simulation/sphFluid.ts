@@ -138,10 +138,10 @@ export class SphFluidSystem {
 
     for (let i = 0; i < this.count; i++) {
       const goldenAngle = i * 2.39996323;
-      const radial = 0.02 + Math.sqrt((i + 0.5) / this.count) * 0.24;
+      const radial = 0.03 + Math.sqrt((i + 0.5) / this.count) * (phase === 'cloud' ? 0.85 : 0.56);
       const ox = Math.cos(goldenAngle) * radial;
       const oz = Math.sin(goldenAngle) * radial;
-      const layer = (i % 3) * 0.012;
+      const layer = (i % 3) * 0.014;
 
       this.px[i] = spawnX + ox;
       this.pz[i] = spawnZ + oz;
@@ -149,7 +149,7 @@ export class SphFluidSystem {
       this.py[i] =
         phase === 'cloud'
           ? gy + 4.6 + layer * 2.0
-          : Math.max(baseGround, gy) + 0.04 + layer;
+          : Math.max(baseGround, gy) + 0.045 + layer;
 
       this.vx[i] = 0;
       this.vz[i] = 0;
@@ -178,8 +178,8 @@ export class SphFluidSystem {
 
     for (let i = 0; i < this.count; i++) {
       const goldenAngle = i * 2.39996323;
-      const radialScale = phase === 'cloud' ? 0.84 : 0.24;
-      const radial = 0.02 + Math.sqrt((i + 0.5) / this.count) * radialScale;
+      const radialScale = phase === 'cloud' ? 0.88 : 0.56;
+      const radial = 0.03 + Math.sqrt((i + 0.5) / this.count) * radialScale;
       const ox = Math.cos(goldenAngle) * radial;
       const oz = Math.sin(goldenAngle) * radial;
 
@@ -229,7 +229,7 @@ export class SphFluidSystem {
     if (prevPhase === 'ice' && newPhase !== 'ice') {
       for (let i = 0; i < this.count; i++) {
         const ang = i * 2.39996323;
-        const rad = 0.02 + Math.sqrt((i + 0.5) / this.count) * 0.24;
+        const rad = 0.03 + Math.sqrt((i + 0.5) / this.count) * 0.56;
         this.px[i] = this.iceBlockX + Math.cos(ang) * rad;
         this.pz[i] = this.iceBlockZ + Math.sin(ang) * rad;
         const gy = sampleHeight(this.px[i], this.pz[i]);
@@ -314,13 +314,14 @@ export class SphFluidSystem {
 
     for (let i = 0; i < this.count; i++) {
       const ang = i * 2.39996323;
-      const kick = phase === 'cloud' ? 1.5 : 0.45;
-      this.vx[i] += forwardX * 3.8 + Math.cos(ang) * kick;
-      this.vz[i] += forwardZ * 3.8 + Math.sin(ang) * kick;
+      const kick = phase === 'cloud' ? 1.5 : 0.95;
+      this.vx[i] += forwardX * 4.5 + Math.cos(ang) * kick;
+      this.vz[i] += forwardZ * 4.5 + Math.sin(ang) * kick;
       if (phase === 'cloud') {
-        this.vy[i] += 2.0;
-      } else if (this.grounded[i]) {
-        this.vy[i] += 3.1 + (i % 3) * 0.2;
+        this.vy[i] += 2.2;
+      } else if (this.grounded[i] || this.vy[i] <= 0.4) {
+        this.vy[i] = Math.max(this.vy[i], 5.6 + (i % 4) * 0.35);
+        this.grounded[i] = 0;
       }
     }
   }
@@ -340,7 +341,7 @@ export class SphFluidSystem {
     isWaterPullHeld: boolean,
     roadSampler?: RoadConstraintSampler,
     buildingSampler?: BuildingConstraintSampler,
-  ): { summary: SphSummary; explodedThisFrame: boolean } {
+  ): { summary: SphSummary; explodedThisFrame: boolean; landedSplash: number } {
     if (this.postExplosionAdhesionCooldown > 0) {
       this.postExplosionAdhesionCooldown = Math.max(0, this.postExplosionAdhesionCooldown - dt);
     }
@@ -458,7 +459,7 @@ export class SphFluidSystem {
       }
 
       this.computeSummary(phase);
-      return { summary: this.summary, explodedThisFrame: false };
+      return { summary: this.summary, explodedThisFrame: false, landedSplash: 0 };
     }
 
     if (this.postPullRelax > 0) {
@@ -474,7 +475,7 @@ export class SphFluidSystem {
       if (this.compressionCharge >= 1.0) {
         this.triggerWaterExplosion();
         this.computeSummary(phase);
-        return { summary: this.summary, explodedThisFrame: true };
+        return { summary: this.summary, explodedThisFrame: true, landedSplash: 1.5 };
       }
     } else {
       if (this.wasPulling) {
@@ -485,7 +486,7 @@ export class SphFluidSystem {
     }
 
     const n = this.count;
-    const h = phase === 'cloud' ? 0.92 : 0.3;
+    const h = phase === 'cloud' ? 0.96 : 0.46;
     const h2 = h * h;
     const invCellSize = 1 / h;
 
@@ -545,21 +546,21 @@ export class SphFluidSystem {
     const isPulling = phase === 'water' && isWaterPullHeld;
     const relaxFactor = this.postPullRelax > 0 ? this.postPullRelax / 0.9 : 0;
     const restDensity = isPulling
-      ? 24.0 + this.compressionCharge * 26.0
+      ? 22.0 + this.compressionCharge * 24.0
       : phase === 'cloud'
         ? 2.4
-        : 11.5 + relaxFactor * 14.0;
+        : 7.4 + relaxFactor * 9.0;
     const pressureStiffness = isPulling
-      ? 2.2
+      ? 2.0
       : phase === 'cloud'
         ? 5.0
-        : 5.8 * (1 - relaxFactor * 0.6);
+        : 5.2 * (1 - relaxFactor * 0.55);
     const cohesionStrength = isPulling
-      ? 16.0
+      ? 18.0
       : phase === 'water'
-        ? 10.5 * adhesionScale
+        ? 7.2 * adhesionScale
         : 2.8;
-    const targetBondDist = isPulling ? 0.045 : phase === 'water' ? 0.11 : 0.46;
+    const targetBondDist = isPulling ? 0.05 : phase === 'water' ? 0.18 : 0.48;
 
     for (let i = 0; i < n; i++) {
       const x1 = this.px[i];
@@ -633,10 +634,11 @@ export class SphFluidSystem {
       }
     }
 
-    const steerAccel = phase === 'water' ? 16.5 : 9.2;
-    const xsphRate = phase === 'water' ? 0.16 : 0.12;
-    const slopeGain = phase === 'water' ? 13.5 : 0;
-    const slopeEps = 0.35;
+    const steerAccel = phase === 'water' ? 18.0 : 9.4;
+    const xsphRate = phase === 'water' ? 0.24 : 0.12;
+    const slopeGain = phase === 'water' ? 16.5 : 0;
+    const slopeEps = 0.4;
+    let landedSplash = 0;
 
     // Smooth slosh wave direction from steering changes (coherent wave without per-particle jitter)
     const dWishX = wishX - this.prevWishX;
@@ -730,8 +732,8 @@ export class SphFluidSystem {
           }
 
           // Smooth elastic surface-tension boundary tether keeps the puddle lush and coherent
-          if (distCenter > 0.42) {
-            const tether = Math.min(12.0, (distCenter - 0.42) * 5.8) * adhesionScale;
+          if (distCenter > 0.72) {
+            const tether = Math.min(13.0, (distCenter - 0.72) * 5.2) * adhesionScale;
             vx += (toCenterX / distCenter) * tether * dt;
             vz += (toCenterZ / distCenter) * tether * dt;
           }
@@ -741,22 +743,23 @@ export class SphFluidSystem {
         py += vy * dt;
         pz += vz * dt;
 
-        const floorY = sampleHeight(px, pz) + 0.032;
+        const floorY = sampleHeight(px, pz) + 0.04;
         if (py <= floorY) {
           py = floorY;
-          if (vy < -2.4) {
-            vy = -vy * 0.24; // clean splash rebound only on genuine drops
+          if (vy < -2.2) {
+            landedSplash = Math.max(landedSplash, Math.min(1.5, Math.abs(vy) / 6.5));
+            vy = -vy * 0.26; // clean splash rebound on drops
           } else {
             vy = 0;
           }
           this.grounded[i] = 1;
 
-          const damp = Math.exp(-(isPulling ? 3.8 : 1.45) * dt);
+          const damp = Math.exp(-(isPulling ? 3.8 : 1.15) * dt);
           vx *= damp;
           vz *= damp;
         } else {
           this.grounded[i] = 0;
-          const airDamp = Math.exp(-0.22 * dt);
+          const airDamp = Math.exp(-0.18 * dt);
           vx *= airDamp;
           vz *= airDamp;
         }
@@ -827,7 +830,7 @@ export class SphFluidSystem {
     }
 
     this.computeSummary(phase);
-    return { summary: this.summary, explodedThisFrame: false };
+    return { summary: this.summary, explodedThisFrame: false, landedSplash };
   }
 
   public computeSummary(phase: HydroPhase = 'water'): SphSummary {

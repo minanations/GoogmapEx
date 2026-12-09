@@ -1,3 +1,5 @@
+import { getSlippyTileUrl } from './clientGeoApi';
+
 export function loadRasterImage(url: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
@@ -45,9 +47,18 @@ async function compositeAtTileZoom(
   const images = await Promise.all(
     coords.map(async ({ rawTx, tx, ty }) => {
       try {
-        const img = await loadRasterImage(
-          `/api/maps/tile?source=${source}&z=${oz}&x=${tx}&y=${ty}`,
-        );
+        const primaryUrl = getSlippyTileUrl(source, oz, tx, ty);
+        let img: HTMLImageElement;
+        try {
+          img = await loadRasterImage(primaryUrl);
+        } catch {
+          const directUrl =
+            source === 'esri'
+              ? `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${oz}/${ty}/${tx}`
+              : `https://tile.openstreetmap.org/${oz}/${tx}/${ty}.png`;
+          if (primaryUrl === directUrl) return null;
+          img = await loadRasterImage(directUrl);
+        }
         if (img.naturalWidth < 16 || img.naturalHeight < 16) return null;
         return { rawTx, ty, img };
       } catch {

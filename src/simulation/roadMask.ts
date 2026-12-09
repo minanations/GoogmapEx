@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 import { getSatelliteTileMeters, localToLatLng } from '../types/world';
+import { fetchRoadVectorsWithFallback } from './clientGeoApi';
 import { fetchMercatorCompositeCanvas } from './mapTileComposite';
 
 export const ROAD_MASK_SIZE = 256;
@@ -183,48 +184,37 @@ export async function fetchTileRoadData(
   maskSize = ROAD_MASK_SIZE,
 ): Promise<TileRoadData | null> {
   try {
-    const resp = await fetch(`/api/maps/road-vectors?lat=${lat}&lng=${lng}&zoom=${zoom}`);
-    if (resp.ok) {
-      const data = (await resp.json()) as {
-        tileMeters: number;
-        south: number;
-        north: number;
-        west: number;
-        east: number;
-        ways?: Array<{ highway: string; points: Array<{ lat: number; lon: number }> }>;
-      };
+    const data = await fetchRoadVectorsWithFallback(lat, lng, zoom);
+    if (data && Array.isArray(data.ways) && data.ways.length > 0) {
+      const canvas = document.createElement('canvas');
+      canvas.width = maskSize;
+      canvas.height = maskSize;
+      const ctx = canvas.getContext('2d');
+      if (ctx) {
+        ctx.fillStyle = '#2b5e30';
+        ctx.fillRect(0, 0, maskSize, maskSize);
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineCap = 'round';
+        ctx.lineJoin = 'round';
+        const pxPerMeter = maskSize / Math.max(10, data.tileMeters);
 
-      if (Array.isArray(data.ways) && data.ways.length > 0) {
-        const canvas = document.createElement('canvas');
-        canvas.width = maskSize;
-        canvas.height = maskSize;
-        const ctx = canvas.getContext('2d');
-        if (ctx) {
-          ctx.fillStyle = '#2b5e30';
-          ctx.fillRect(0, 0, maskSize, maskSize);
-          ctx.strokeStyle = '#ffffff';
-          ctx.lineCap = 'round';
-          ctx.lineJoin = 'round';
-          const pxPerMeter = maskSize / Math.max(10, data.tileMeters);
-
-          for (const way of data.ways) {
-            if (!way.points || way.points.length < 2) continue;
-            const wMeters = getHighwayWidthMeters(way.highway);
-            ctx.lineWidth = Math.max(3.2, Math.min(maskSize * 0.24, wMeters * pxPerMeter));
-            ctx.beginPath();
-            for (let i = 0; i < way.points.length; i++) {
-              const pt = way.points[i];
-              const x = ((pt.lon - data.west) / (data.east - data.west)) * maskSize;
-              const y = ((data.north - pt.lat) / (data.north - data.south)) * maskSize;
-              if (i === 0) ctx.moveTo(x, y);
-              else ctx.lineTo(x, y);
-            }
-            ctx.stroke();
+        for (const way of data.ways) {
+          if (!way.points || way.points.length < 2) continue;
+          const wMeters = getHighwayWidthMeters(way.highway);
+          ctx.lineWidth = Math.max(3.2, Math.min(maskSize * 0.24, wMeters * pxPerMeter));
+          ctx.beginPath();
+          for (let i = 0; i < way.points.length; i++) {
+            const pt = way.points[i];
+            const x = ((pt.lon - data.west) / (data.east - data.west)) * maskSize;
+            const y = ((data.north - pt.lat) / (data.north - data.south)) * maskSize;
+            if (i === 0) ctx.moveTo(x, y);
+            else ctx.lineTo(x, y);
           }
-
-          const imgData = ctx.getImageData(0, 0, maskSize, maskSize);
-          return buildDistanceAndGrassTexture(imgData.data, maskSize);
+          ctx.stroke();
         }
+
+        const imgData = ctx.getImageData(0, 0, maskSize, maskSize);
+        return buildDistanceAndGrassTexture(imgData.data, maskSize);
       }
     }
   } catch {

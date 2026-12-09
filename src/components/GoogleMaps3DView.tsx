@@ -13,6 +13,7 @@ import {
   buildTileBuildingsBundle,
   fetchTileBuildingFootprints,
 } from '../simulation/buildings3d';
+import { fetchElevationGridWithFallback } from '../simulation/clientGeoApi';
 import { fetchMercatorCompositeCanvas } from '../simulation/mapTileComposite';
 import { fetchTileRoadData } from '../simulation/roadMask';
 import { createSunlitSkyboxAndEnvironment } from '../simulation/skyboxEnvironment';
@@ -308,8 +309,8 @@ function FallbackMaps3DCanvas({
       const cosLat = Math.max(0.15, Math.cos((location.lat * Math.PI) / 180));
       const spanDeg = terrainSpan / (111320 * cosLat);
       try {
-        const [elevResp, satCanvas, roadData, footprints, trees] = await Promise.all([
-          fetch(`/api/maps/elevation?lat=${location.lat}&lng=${location.lng}&span=${spanDeg}&grid=15`),
+        const [elevPayload, satCanvas, roadData, footprints, trees] = await Promise.all([
+          fetchElevationGridWithFallback(location.lat, location.lng, spanDeg, 15),
           fetchMercatorCompositeCanvas(location.lat, location.lng, 17.5, 'esri', 1024),
           fetchTileRoadData(location.lat, location.lng, 18, 512),
           fetchTileBuildingFootprints(location.lat, location.lng, 18),
@@ -317,19 +318,16 @@ function FallbackMaps3DCanvas({
         ]);
         if (disposed) return;
 
-        if (elevResp.ok) {
-          const payload = (await elevResp.json()) as { elevations?: number[]; gridSize?: number };
-          if (Array.isArray(payload.elevations) && payload.elevations.length > 0) {
-            elevGrid = payload.elevations;
-            elevGridSize = payload.gridSize || 15;
-            const minE = Math.min(...elevGrid);
-            const maxE = Math.max(...elevGrid);
-            const range = Math.max(1, maxE - minE);
-            elevCenter = sampleBilinear(elevGrid, elevGridSize, 0.5, 0.5);
-            elevScale = range > 220 ? 220 / range : 0.85;
-            rebuildTerrainVerts();
-            rebuildNodeMarkers();
-          }
+        if (elevPayload && Array.isArray(elevPayload.elevations) && elevPayload.elevations.length > 0) {
+          elevGrid = elevPayload.elevations;
+          elevGridSize = elevPayload.gridSize || 15;
+          const minE = Math.min(...elevGrid);
+          const maxE = Math.max(...elevGrid);
+          const range = Math.max(1, maxE - minE);
+          elevCenter = sampleBilinear(elevGrid, elevGridSize, 0.5, 0.5);
+          elevScale = range > 220 ? 220 / range : 0.85;
+          rebuildTerrainVerts();
+          rebuildNodeMarkers();
         }
 
         if (satCanvas) {
@@ -524,7 +522,15 @@ function FallbackMaps3DCanvas({
       );
       camera.lookAt(focusTarget);
 
-      skyHandle.update(elapsed);
+      skyHandle.update(
+        elapsed,
+        12,
+        true,
+        camera.position,
+        dirLight,
+        hemi,
+        dirLight,
+      );
       renderer.render(scene, camera);
       raf = requestAnimationFrame(renderLoop);
     };
@@ -554,9 +560,9 @@ function FallbackMaps3DCanvas({
 
       {/* Station interactive selector when clicking a 3D pin */}
       {selectedNode && (
-        <div className="pointer-events-auto absolute bottom-24 right-4 z-20 w-64 rounded-2xl border border-cyan-400/35 bg-[#091322]/95 p-3.5 shadow-2xl">
-          <div className="text-sm font-semibold text-white">{selectedNode.label}</div>
-          <div className="mt-1 text-xs text-slate-400">
+        <div className="tomodachi-box pointer-events-auto absolute bottom-24 right-4 z-20 w-64 p-3.5">
+          <div className="app-text-main text-sm font-bold">{selectedNode.label}</div>
+          <div className="app-text-muted mt-1 text-xs">
             {selectedNode.type === 'well'
               ? 'Starting aquifer well point.'
               : 'In-ground tri-phase station (choose Water, Ice, or Cloud).'}
@@ -568,14 +574,14 @@ function FallbackMaps3DCanvas({
                 onTriggerPhaseFromNode(selectedNode);
                 setSelectedNode(null);
               }}
-              className="flex-1 rounded-lg bg-cyan-500 px-3 py-1.5 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
+              className="btn-glass-orange flex-1 rounded-lg px-3 py-1.5 text-xs font-bold"
             >
               {selectedNode.type === 'well' ? 'Spawn at Well' : 'Enter Station'}
             </button>
             <button
               type="button"
               onClick={() => setSelectedNode(null)}
-              className="rounded-lg border border-white/15 px-2.5 py-1.5 text-xs text-slate-300 hover:bg-white/10"
+              className="btn-glass-orange-soft rounded-lg px-2.5 py-1.5 text-xs font-bold"
             >
               Close
             </button>
@@ -792,11 +798,11 @@ function GooglePhotorealisticMap3D({
             anchor={anchorMarker}
             onClose={() => setActivePopoverNode(null)}
           >
-            <div className="min-w-48 rounded-lg bg-slate-950 p-3 text-slate-100">
-              <div className="text-sm font-semibold">
+            <div className="tomodachi-box-tight app-text-main min-w-48 p-3">
+              <div className="text-sm font-bold">
                 {activePopoverNode.label}
               </div>
-              <div className="mt-1 text-xs text-slate-400">
+              <div className="app-text-muted mt-1 text-xs">
                 {activePopoverNode.type === 'well'
                   ? 'Starting aquifer well point.'
                   : 'In-ground tri-phase station (choose Water, Ice, or Cloud).'}
@@ -807,7 +813,7 @@ function GooglePhotorealisticMap3D({
                   onTriggerPhaseFromNode(activePopoverNode);
                   setActivePopoverNode(null);
                 }}
-                className="mt-2.5 w-full rounded-md bg-cyan-500 px-2.5 py-1.5 text-xs font-semibold text-slate-950 hover:bg-cyan-400"
+                className="btn-glass-orange mt-2.5 w-full rounded-md px-2.5 py-1.5 text-xs font-bold"
               >
                 {activePopoverNode.type === 'well'
                   ? 'Spawn at Starting Well'
@@ -848,7 +854,7 @@ export function GoogleMaps3DView(props: GoogleMaps3DViewProps) {
       )}
 
       {/* Top-right 3D map layer & camera lock controls */}
-      <div className="pointer-events-auto absolute right-4 top-20 z-20 flex items-center gap-2 rounded-xl border border-white/15 bg-slate-950/80 p-1.5 backdrop-blur-md">
+      <div className="tomodachi-box-tight pointer-events-auto absolute right-4 top-20 z-20 flex items-center gap-1.5 p-1">
         <button
           type="button"
           onClick={() =>
@@ -856,17 +862,15 @@ export function GoogleMaps3DView(props: GoogleMaps3DViewProps) {
               m === MapMode.SATELLITE ? MapMode.HYBRID : MapMode.SATELLITE,
             )
           }
-          className="rounded-lg px-2.5 py-1.5 text-xs font-medium text-slate-200 transition-colors hover:bg-white/10"
+          className="btn-glass-orange-soft rounded-lg px-2.5 py-1.5 text-xs font-bold"
         >
           {mapMode === MapMode.SATELLITE ? 'Satellite' : 'Hybrid'}
         </button>
         <button
           type="button"
           onClick={() => setFollowPlayer((f) => !f)}
-          className={`rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
-            followPlayer
-              ? 'bg-cyan-500 text-slate-950'
-              : 'text-slate-300 hover:bg-white/10'
+          className={`rounded-lg px-2.5 py-1.5 text-xs font-bold ${
+            followPlayer ? 'btn-glass-orange-active' : 'btn-glass-orange-soft'
           }`}
         >
           {followPlayer ? 'Camera Locked' : 'Free Orbit'}

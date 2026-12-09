@@ -87,6 +87,29 @@ export interface HumanPalette {
   hasSunglasses?: boolean;
 }
 
+const SHARED_CLOTH_WEAVE_TEX = (() => {
+  const c = document.createElement('canvas');
+  c.width = 64;
+  c.height = 64;
+  const ctx = c.getContext('2d')!;
+  ctx.fillStyle = '#f1f5f9';
+  ctx.fillRect(0, 0, 64, 64);
+  for (let y = 0; y < 64; y += 2) {
+    for (let x = 0; x < 64; x += 2) {
+      const diag = ((x + y) % 4 === 0) ? 235 : 252;
+      ctx.fillStyle = `rgb(${diag},${diag},${diag})`;
+      ctx.fillRect(x, y, 2, 2);
+    }
+  }
+  const tex = new THREE.CanvasTexture(c);
+  tex.wrapS = THREE.RepeatWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.repeat.set(3, 3);
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.needsUpdate = true;
+  return tex;
+})();
+
 export function buildArticulatedHumanRig(
   palette: HumanPalette,
   isSoftwareGl: boolean,
@@ -96,12 +119,21 @@ export function buildArticulatedHumanRig(
 
   const skinMat = new THREE.MeshStandardMaterial({ color: palette.skin, roughness: 0.6 });
   const jacketMat = new THREE.MeshStandardMaterial({
+    map: SHARED_CLOTH_WEAVE_TEX,
     color: palette.jacket,
     roughness: 0.56,
     metalness: 0.06,
   });
-  const shirtMat = new THREE.MeshStandardMaterial({ color: palette.shirt, roughness: 0.72 });
-  const pantsMat = new THREE.MeshStandardMaterial({ color: palette.pants, roughness: 0.8 });
+  const shirtMat = new THREE.MeshStandardMaterial({
+    map: SHARED_CLOTH_WEAVE_TEX,
+    color: palette.shirt,
+    roughness: 0.72,
+  });
+  const pantsMat = new THREE.MeshStandardMaterial({
+    map: SHARED_CLOTH_WEAVE_TEX,
+    color: palette.pants,
+    roughness: 0.8,
+  });
   const shoeMat = new THREE.MeshStandardMaterial({ color: palette.shoes, roughness: 0.42 });
   const soleMat = new THREE.MeshStandardMaterial({ color: '#f1f5f9', roughness: 0.65 });
   const hairMat = new THREE.MeshStandardMaterial({ color: palette.hair, roughness: 0.86 });
@@ -574,6 +606,12 @@ export class HumanAndCarsManager {
   private slopeTiltPitch = 0;
   private lastSlopeNotice = '';
   private lastExhaustNoticeAt = -99;
+  private punchTimer = 0;
+  private punchHand: 1 | -1 = 1;
+  private punchHitDone = false;
+  private punchHitCb: ((hx: number, hz: number) => void) | null = null;
+  private headlightMatRef: THREE.MeshStandardMaterial | null = null;
+  private headlightBeamMatRef: THREE.MeshBasicMaterial | null = null;
   private readonly disposables: Array<{ dispose: () => void }> = [];
 
   constructor(isSoftwareGl: boolean) {
@@ -595,6 +633,16 @@ export class HumanAndCarsManager {
     this.root.add(this.rig.root);
     this.buildRealisticCars(isSoftwareGl);
     this.root.visible = false;
+  }
+
+  public setNightFactor(night01: number): void {
+    const n = Math.max(0, Math.min(1, night01));
+    if (this.headlightMatRef) {
+      this.headlightMatRef.emissiveIntensity = 0.75 + n * 2.35;
+    }
+    if (this.headlightBeamMatRef) {
+      this.headlightBeamMatRef.opacity = n * 0.24;
+    }
   }
 
   private buildRealisticCars(isSoftwareGl: boolean) {
@@ -624,6 +672,18 @@ export class HumanAndCarsManager {
       emissiveIntensity: 0.9,
       roughness: 0.1,
     });
+    this.headlightMatRef = headlightMat;
+    const beamMat = new THREE.MeshBasicMaterial({
+      color: '#fef3c7',
+      transparent: true,
+      opacity: 0,
+      depthWrite: false,
+      blending: THREE.AdditiveBlending,
+    });
+    this.headlightBeamMatRef = beamMat;
+    const beamGeo = new THREE.ConeGeometry(1.15, 5.4, 14, 1, true);
+    beamGeo.rotateX(Math.PI / 2);
+    this.disposables.push(beamMat, beamGeo);
     const chromeMat = new THREE.MeshStandardMaterial({
       color: '#e2e8f0',
       roughness: 0.12,
@@ -754,6 +814,11 @@ export class HumanAndCarsManager {
       const hlR = new THREE.Mesh(lightGeo, headlightMat);
       hlR.position.set(0.64, 0.64, 2.06);
 
+      const beamL = new THREE.Mesh(beamGeo, beamMat);
+      beamL.position.set(-0.62, 0.48, 4.7);
+      const beamR = new THREE.Mesh(beamGeo, beamMat);
+      beamR.position.set(0.62, 0.48, 4.7);
+
       const tlL = new THREE.Mesh(lightGeo, brakeLightMat);
       tlL.position.set(-0.64, 0.7, -2.07);
       const tlR = new THREE.Mesh(lightGeo, brakeLightMat);
@@ -775,6 +840,8 @@ export class HumanAndCarsManager {
         mirR,
         hlL,
         hlR,
+        beamL,
+        beamR,
         tlL,
         tlR,
         exL,
@@ -928,6 +995,18 @@ export class HumanAndCarsManager {
         this.exhausted = true;
       }
     }
+  }
+
+  public punchFists(onPunchHit?: (hx: number, hz: number) => void): boolean {
+    if (this.activeVehicleIdx >= 0 || this.punchTimer > 0.08) return false;
+    this.punchHand = this.punchHand === 1 ? -1 : 1;
+    this.punchTimer = 0.28;
+    this.punchHitDone = false;
+    this.punchHitCb = onPunchHit || null;
+    // Slight forward step lunge
+    this.vx += Math.sin(this.yaw) * 2.2;
+    this.vz += Math.cos(this.yaw) * 2.2;
+    return true;
   }
 
   public toggleVehicle(
@@ -1173,12 +1252,12 @@ export class HumanAndCarsManager {
     const wantsClimb = uphillDeg >= 42;
     const wantsSteepHike = uphillDeg >= 12 && uphillDeg < 26;
 
-    // Sprint ramp builds slowly (~2.6s to top speed 5.5 m/s) & requires non-exhausted stamina
+    // Sprint ramp builds briskly (~0.85s to top speed 5.8 m/s) & requires non-exhausted stamina
     const canSprint = sprintHeld && hasMove && !this.exhausted && uphillDeg < 18 && this.grounded;
     if (canSprint) {
-      this.sprintRamp = Math.min(1, this.sprintRamp + dt * 0.38);
+      this.sprintRamp = Math.min(1, this.sprintRamp + dt * 1.15);
     } else {
-      const decay = uphillDeg >= 14 ? 1.7 : sprintHeld ? 0.65 : 1.05;
+      const decay = uphillDeg >= 14 ? 1.7 : sprintHeld ? 0.65 : 1.25;
       this.sprintRamp = Math.max(0, this.sprintRamp - dt * decay);
     }
 
@@ -1188,8 +1267,8 @@ export class HumanAndCarsManager {
       const curYaw = Math.atan2(this.vx, this.vz);
       const wishYaw = Math.atan2(ctx.wishX, ctx.wishZ);
       const turnAmt = Math.abs(wrapAngleDiff(wishYaw, curYaw));
-      if (turnAmt > 0.9) {
-        this.sprintRamp = Math.max(0, this.sprintRamp - dt * 0.9);
+      if (turnAmt > 1.1) {
+        this.sprintRamp = Math.max(0, this.sprintRamp - dt * 0.65);
       }
     }
 
@@ -1228,39 +1307,39 @@ export class HumanAndCarsManager {
       }
     }
 
-    // Realistic Walk (1.65 m/s) -> Gradual Sprint (5.5 m/s max) with heavy uphill penalties
-    let targetSpeed = 1.65 + (5.5 - 1.65) * Math.pow(this.sprintRamp, 0.85);
+    // Responsive Walk (1.95 m/s) -> Sprint (5.8 m/s max) with realistic uphill penalties
+    let targetSpeed = 1.95 + (5.8 - 1.95) * Math.pow(this.sprintRamp, 0.72);
     if (wantsClimb) {
-      targetSpeed = this.exhausted ? 0.32 : sprintHeld ? 1.05 : 0.78;
+      targetSpeed = this.exhausted ? 0.35 : sprintHeld ? 1.15 : 0.85;
     } else if (wantsAllFours) {
-      targetSpeed = this.exhausted ? 0.72 : sprintHeld ? 1.48 : 1.15;
+      targetSpeed = this.exhausted ? 0.75 : sprintHeld ? 1.62 : 1.25;
     } else if (wantsSteepHike) {
       const t = (uphillDeg - 12) / 14;
-      const walkCap = THREE.MathUtils.lerp(1.5, 1.12, t);
-      const hikeSprintCap = THREE.MathUtils.lerp(2.75, 1.55, t);
+      const walkCap = THREE.MathUtils.lerp(1.65, 1.2, t);
+      const hikeSprintCap = THREE.MathUtils.lerp(2.9, 1.65, t);
       targetSpeed = Math.min(targetSpeed, canSprint ? hikeSprintCap : walkCap);
     } else if (uphillDeg > 4) {
-      targetSpeed *= 1 - ((uphillDeg - 4) / 8) * 0.15;
+      targetSpeed *= 1 - ((uphillDeg - 4) / 8) * 0.14;
     } else if (uphillDeg < -24) {
       // Cautious braking descent on very steep downhill slopes
-      targetSpeed = Math.min(targetSpeed, 2.3);
+      targetSpeed = Math.min(targetSpeed, 2.45);
     }
     if (this.exhausted && !wantsAllFours && !wantsClimb) {
-      targetSpeed = Math.min(targetSpeed, 1.32);
+      targetSpeed = Math.min(targetSpeed, 1.45);
     }
 
-    const activeSprint = canSprint && this.sprintRamp > 0.15;
+    const activeSprint = canSprint && this.sprintRamp > 0.1;
     const accelRate = hasMove
       ? this.grounded
         ? wantsAllFours || wantsClimb
-          ? 5.0
+          ? 7.0
           : activeSprint
-            ? 2.6
-            : 4.5
-        : 2.2
+            ? 6.8
+            : 8.5
+        : 3.0
       : this.grounded
-        ? 8.5
-        : 1.2;
+        ? 10.5
+        : 1.6;
 
     this.vx = THREE.MathUtils.lerp(this.vx, ctx.wishX * targetSpeed, Math.min(1, dt * accelRate));
     this.vz = THREE.MathUtils.lerp(this.vz, ctx.wishZ * targetSpeed, Math.min(1, dt * accelRate));
@@ -1365,6 +1444,32 @@ export class HumanAndCarsManager {
       ctx.elapsedSec,
     );
 
+    // Punch combo pose overlay when throwing left/right fists
+    if (this.punchTimer > 0) {
+      this.punchTimer = Math.max(0, this.punchTimer - dt);
+      const pProgress = 1 - this.punchTimer / 0.28;
+      const thrust = Math.sin(Math.min(1, pProgress) * Math.PI);
+      if (!this.punchHitDone && pProgress >= 0.28) {
+        this.punchHitDone = true;
+        const hitX = this.x + Math.sin(this.yaw) * 1.15;
+        const hitZ = this.z + Math.cos(this.yaw) * 1.15;
+        this.punchHitCb?.(hitX, hitZ);
+      }
+      if (this.punchHand === 1) {
+        this.rig.rightShoulder.rotation.x = -1.62 * thrust;
+        this.rig.rightElbow.rotation.x = -0.15;
+        this.rig.leftShoulder.rotation.x = -0.55;
+        this.rig.leftElbow.rotation.x = -1.45;
+        this.rig.spine.rotation.y = -0.42 * thrust;
+      } else {
+        this.rig.leftShoulder.rotation.x = -1.62 * thrust;
+        this.rig.leftElbow.rotation.x = -0.15;
+        this.rig.rightShoulder.rotation.x = -0.55;
+        this.rig.rightElbow.rotation.x = -1.45;
+        this.rig.spine.rotation.y = 0.42 * thrust;
+      }
+    }
+
     this.rig.root.position.set(this.x, this.y, this.z);
     this.rig.root.rotation.order = 'YXZ';
     this.rig.root.rotation.set(this.slopeTiltPitch, this.yaw, bankRoll);
@@ -1405,7 +1510,7 @@ export class HumanAndCarsManager {
 }
 
 // ============================================================================
-// AUTONOMOUS CITY NPC PEDESTRIANS (Articulated Crowd Walking Around Streets)
+// AUTONOMOUS CITY NPC PEDESTRIANS (Combat, Knockback, Grab & Mario Capture)
 // ============================================================================
 interface CityNpc {
   rig: ArticulatedHumanRig;
@@ -1413,6 +1518,7 @@ interface CityNpc {
   y: number;
   z: number;
   vx: number;
+  vy: number;
   vz: number;
   yaw: number;
   baseSpeed: number;
@@ -1420,6 +1526,13 @@ interface CityNpc {
   wanderTimer: number;
   targetYaw: number;
   startleTimer: number;
+  hp: number;
+  maxHp: number;
+  hurtTimer: number;
+  koTimer: number;
+  captured: boolean;
+  grabbedByPlayer: boolean;
+  grounded: boolean;
 }
 
 const NPC_PALETTES: HumanPalette[] = [
@@ -1434,6 +1547,10 @@ const NPC_PALETTES: HumanPalette[] = [
 export class CityNpcManager {
   public readonly root = new THREE.Group();
   public readonly npcs: CityNpc[] = [];
+  public totalKnockouts = 0;
+
+  private readonly captureHatGroup = new THREE.Group();
+  private capturedIdx = -1;
   private readonly disposables: Array<{ dispose: () => void }> = [];
 
   constructor(isSoftwareGl: boolean, count = 18) {
@@ -1449,6 +1566,7 @@ export class CityNpcManager {
         y: 0,
         z: 0,
         vx: 0,
+        vy: 0,
         vz: 0,
         yaw: (i * 1.7) % (Math.PI * 2),
         baseSpeed: 1.55 + (i % 4) * 0.32,
@@ -1456,8 +1574,62 @@ export class CityNpcManager {
         wanderTimer: 2 + (i % 5),
         targetYaw: (i * 1.7) % (Math.PI * 2),
         startleTimer: 0,
+        hp: 3,
+        maxHp: 3,
+        hurtTimer: 0,
+        koTimer: 0,
+        captured: false,
+        grabbedByPlayer: false,
+        grounded: true,
       });
     }
+
+    // Shared Mario Cappy Capture Hat + Mustache overlay (mounted on captured NPC head)
+    const capRedMat = new THREE.MeshStandardMaterial({ color: '#dc2626', roughness: 0.42 });
+    const whiteMat = new THREE.MeshBasicMaterial({ color: '#ffffff' });
+    const eyeBlackMat = new THREE.MeshBasicMaterial({ color: '#09090b' });
+    const crownGeo = new THREE.SphereGeometry(0.148, 14, 10);
+    crownGeo.scale(1.06, 0.72, 1.12);
+    const brimGeo = new THREE.CylinderGeometry(0.16, 0.16, 0.025, 14, 1, false, -0.7, Math.PI * 0.9);
+    const badgeGeo = new THREE.CircleGeometry(0.048, 12);
+    const eyeGeo = new THREE.SphereGeometry(0.024, 8, 6);
+    const pupGeo = new THREE.SphereGeometry(0.013, 6, 6);
+    const stacheGeo = new THREE.CapsuleGeometry(0.02, 0.08, 4, 8);
+    stacheGeo.rotateZ(Math.PI / 2);
+
+    const crown = new THREE.Mesh(crownGeo, capRedMat);
+    crown.position.set(0, 0.25, 0);
+    const brim = new THREE.Mesh(brimGeo, capRedMat);
+    brim.position.set(0, 0.205, 0.055);
+    brim.rotation.y = Math.PI * 0.25;
+    const badge = new THREE.Mesh(badgeGeo, whiteMat);
+    badge.position.set(0, 0.26, 0.162);
+    const cEyeL = new THREE.Mesh(eyeGeo, whiteMat);
+    cEyeL.position.set(-0.06, 0.23, 0.145);
+    const cEyeR = new THREE.Mesh(eyeGeo, whiteMat);
+    cEyeR.position.set(0.06, 0.23, 0.145);
+    const cPupL = new THREE.Mesh(pupGeo, eyeBlackMat);
+    cPupL.position.z = 0.018;
+    cEyeL.add(cPupL);
+    const cPupR = new THREE.Mesh(pupGeo, eyeBlackMat);
+    cPupR.position.z = 0.018;
+    cEyeR.add(cPupR);
+    const stache = new THREE.Mesh(stacheGeo, eyeBlackMat);
+    stache.position.set(0, 0.135, 0.128);
+
+    this.captureHatGroup.add(crown, brim, badge, cEyeL, cEyeR, stache);
+    this.captureHatGroup.visible = false;
+    this.disposables.push(
+      capRedMat,
+      whiteMat,
+      eyeBlackMat,
+      crownGeo,
+      brimGeo,
+      badgeGeo,
+      eyeGeo,
+      pupGeo,
+      stacheGeo,
+    );
   }
 
   public scatterAround(
@@ -1467,6 +1639,7 @@ export class CityNpcManager {
     sampleBuildings: BuildingConstraintSampler,
     sampleTrees: TreeConstraintSampler,
   ) {
+    this.releaseCapture();
     for (let i = 0; i < this.npcs.length; i++) {
       const npc = this.npcs[i];
       const angle = (i / this.npcs.length) * Math.PI * 2 + (i % 3) * 0.35;
@@ -1480,16 +1653,24 @@ export class CityNpcManager {
       npc.x = px;
       npc.z = pz;
       npc.y = getTerrainHeight(px, pz);
+      npc.vy = 0;
+      npc.grounded = true;
       npc.yaw = (angle + Math.PI * 0.5) % (Math.PI * 2);
       npc.targetYaw = npc.yaw;
       npc.startleTimer = 0;
+      npc.hp = npc.maxHp;
+      npc.hurtTimer = 0;
+      npc.koTimer = 0;
+      npc.captured = false;
+      npc.grabbedByPlayer = false;
       npc.rig.root.position.set(npc.x, npc.y, npc.z);
-      npc.rig.root.rotation.y = npc.yaw;
+      npc.rig.root.rotation.set(0, npc.yaw, 0);
     }
   }
 
   public startleNear(sx: number, sz: number, radius = 9.0) {
     for (const npc of this.npcs) {
+      if (npc.captured || npc.grabbedByPlayer || npc.koTimer > 0) continue;
       const dx = npc.x - sx;
       const dz = npc.z - sz;
       const d = Math.hypot(dx, dz);
@@ -1498,6 +1679,217 @@ export class CityNpcManager {
         npc.targetYaw = Math.atan2(dx, dz);
       }
     }
+  }
+
+  public damageNear(
+    hx: number,
+    hz: number,
+    radius: number,
+    damage: number,
+    srcX: number,
+    srcZ: number,
+  ): { hits: number; knockouts: number } {
+    let hits = 0;
+    let knockouts = 0;
+    for (const npc of this.npcs) {
+      if (npc.captured || npc.grabbedByPlayer || npc.koTimer > 0 || npc.hurtTimer > 0.05) {
+        continue;
+      }
+      const d = Math.hypot(npc.x - hx, npc.z - hz);
+      if (d <= radius) {
+        hits++;
+        npc.hp = Math.max(0, npc.hp - damage);
+        npc.hurtTimer = 0.28;
+        npc.startleTimer = 3.2;
+
+        let dx = npc.x - srcX;
+        let dz = npc.z - srcZ;
+        const dLen = Math.hypot(dx, dz);
+        if (dLen > 0.01) {
+          dx /= dLen;
+          dz /= dLen;
+        } else {
+          dx = Math.sin(npc.yaw);
+          dz = Math.cos(npc.yaw);
+        }
+
+        const knockForce = npc.hp <= 0 ? 11.5 : 7.2;
+        npc.vx = dx * knockForce;
+        npc.vz = dz * knockForce;
+        npc.vy = npc.hp <= 0 ? 7.2 : 4.4;
+        npc.grounded = false;
+        npc.targetYaw = Math.atan2(dx, dz);
+
+        if (npc.hp <= 0) {
+          npc.koTimer = 3.6;
+          knockouts++;
+          this.totalKnockouts++;
+        }
+      }
+    }
+    return { hits, knockouts };
+  }
+
+  public findGrabCandidate(px: number, pz: number, radius = 1.65): number {
+    let bestIdx = -1;
+    let bestD = radius;
+    for (let i = 0; i < this.npcs.length; i++) {
+      const npc = this.npcs[i];
+      if (npc.captured || npc.grabbedByPlayer || npc.koTimer > 0) continue;
+      const d = Math.hypot(npc.x - px, npc.z - pz);
+      if (d < bestD) {
+        bestD = d;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx >= 0) {
+      this.npcs[bestIdx].grabbedByPlayer = true;
+    }
+    return bestIdx;
+  }
+
+  public positionGrabbedNpc(idx: number, x: number, y: number, z: number, yaw: number) {
+    const npc = this.npcs[idx];
+    if (!npc) return;
+    npc.x = x;
+    npc.y = y;
+    npc.z = z;
+    npc.yaw = yaw;
+    npc.rig.root.position.set(x, y, z);
+    npc.rig.root.rotation.set(0, yaw, Math.PI * 0.45);
+  }
+
+  public throwGrabbedNpc(idx: number, vx: number, vy: number, vz: number) {
+    const npc = this.npcs[idx];
+    if (!npc) return;
+    npc.grabbedByPlayer = false;
+    npc.vx = vx;
+    npc.vy = vy;
+    npc.vz = vz;
+    npc.grounded = false;
+    npc.hp = 0;
+    npc.hurtTimer = 0.4;
+    npc.koTimer = 3.8;
+    this.totalKnockouts++;
+  }
+
+  public captureNear(
+    cx: number,
+    cz: number,
+    radius = 1.45,
+  ): { idx: number; x: number; y: number; z: number; yaw: number } | null {
+    if (this.capturedIdx >= 0) return null;
+    let bestIdx = -1;
+    let bestD = radius;
+    for (let i = 0; i < this.npcs.length; i++) {
+      const npc = this.npcs[i];
+      if (npc.koTimer > 0 || npc.grabbedByPlayer) continue;
+      const d = Math.hypot(npc.x - cx, npc.z - cz);
+      if (d < bestD) {
+        bestD = d;
+        bestIdx = i;
+      }
+    }
+    if (bestIdx < 0) return null;
+    const npc = this.npcs[bestIdx];
+    npc.captured = true;
+    this.capturedIdx = bestIdx;
+    this.captureHatGroup.visible = true;
+    npc.rig.headGroup.add(this.captureHatGroup);
+    return {
+      idx: bestIdx,
+      x: npc.x,
+      y: npc.y,
+      z: npc.z,
+      yaw: npc.yaw,
+    };
+  }
+
+  public driveCapturedNpc(
+    idx: number,
+    ctx: ModeUpdateContext,
+    jumpTriggered: boolean,
+    sprintHeld: boolean,
+  ): { x: number; y: number; z: number; vx: number; vz: number; yaw: number; speed: number } | null {
+    const npc = this.npcs[idx];
+    if (!npc || !npc.captured) return null;
+    const { dt, getTerrainHeight, sampleBuildings, sampleTrees } = ctx;
+    const targetSpeed = sprintHeld ? 10.2 : 6.6;
+    npc.vx = THREE.MathUtils.lerp(npc.vx, ctx.wishX * targetSpeed, Math.min(1, dt * 11));
+    npc.vz = THREE.MathUtils.lerp(npc.vz, ctx.wishZ * targetSpeed, Math.min(1, dt * 11));
+
+    if (jumpTriggered && npc.grounded) {
+      npc.vy = 9.4;
+      npc.grounded = false;
+    }
+    npc.vy -= 23.0 * dt;
+
+    const safe = pushOutFromObstacles(
+      npc.x + npc.vx * dt,
+      npc.y + 0.45,
+      npc.z + npc.vz * dt,
+      npc.vx,
+      npc.vz,
+      0.34,
+      sampleBuildings,
+      sampleTrees,
+    );
+    npc.x = safe.x;
+    npc.z = safe.z;
+    npc.y += npc.vy * dt;
+
+    const gy = getTerrainHeight(npc.x, npc.z);
+    if (npc.y <= gy) {
+      npc.y = gy;
+      npc.vy = 0;
+      npc.grounded = true;
+    }
+
+    const spd = Math.hypot(npc.vx, npc.vz);
+    if (spd > 0.25) {
+      const targetYaw = Math.atan2(npc.vx, npc.vz);
+      npc.yaw += wrapAngleDiff(targetYaw, npc.yaw) * Math.min(1, dt * 13);
+      npc.stridePhase += dt * spd * 2.5;
+    }
+
+    animateHumanLimbs(
+      npc.rig,
+      spd,
+      npc.stridePhase,
+      npc.grounded,
+      npc.vy,
+      sprintHeld,
+      dt,
+      sprintHeld && spd > 4 ? 'run' : spd > 0.2 ? 'walk' : 'idle',
+      0,
+      false,
+      ctx.elapsedSec,
+    );
+    npc.rig.root.position.set(npc.x, npc.y, npc.z);
+    npc.rig.root.rotation.set(0, npc.yaw, 0);
+    npc.rig.shadowDisc.position.y = Math.max(0.05, gy - npc.y + 0.05);
+
+    return {
+      x: npc.x,
+      y: npc.y,
+      z: npc.z,
+      vx: npc.vx,
+      vz: npc.vz,
+      yaw: npc.yaw,
+      speed: spd,
+    };
+  }
+
+  public releaseCapture(): { x: number; y: number; z: number; yaw: number } | null {
+    if (this.capturedIdx < 0) return null;
+    const npc = this.npcs[this.capturedIdx];
+    this.captureHatGroup.visible = false;
+    this.captureHatGroup.parent?.remove(this.captureHatGroup);
+    this.capturedIdx = -1;
+    if (!npc) return null;
+    npc.captured = false;
+    npc.startleTimer = 1.2;
+    return { x: npc.x, y: npc.y, z: npc.z, yaw: npc.yaw };
   }
 
   public step(
@@ -1511,6 +1903,46 @@ export class CityNpcManager {
   ) {
     for (let i = 0; i < this.npcs.length; i++) {
       const npc = this.npcs[i];
+      if (npc.captured || npc.grabbedByPlayer) continue;
+
+      if (npc.hurtTimer > 0) npc.hurtTimer = Math.max(0, npc.hurtTimer - dt);
+
+      // Knocked-out / tumbling airborne or flat recovery
+      if (npc.koTimer > 0 || !npc.grounded) {
+        if (npc.koTimer > 0) {
+          npc.koTimer = Math.max(0, npc.koTimer - dt);
+          if (npc.koTimer === 0) {
+            npc.hp = npc.maxHp;
+            npc.rig.root.rotation.x = 0;
+            npc.rig.root.rotation.z = 0;
+          }
+        }
+        npc.vy -= 21.0 * dt;
+        const safeKo = pushOutFromObstacles(
+          npc.x + npc.vx * dt,
+          npc.y + 0.4,
+          npc.z + npc.vz * dt,
+          npc.vx,
+          npc.vz,
+          0.35,
+          sampleBuildings,
+          sampleTrees,
+        );
+        npc.x = safeKo.x;
+        npc.z = safeKo.z;
+        npc.y += npc.vy * dt;
+        const gyKo = getTerrainHeight(npc.x, npc.z);
+        if (npc.y <= gyKo) {
+          npc.y = gyKo;
+          npc.vy = 0;
+          npc.grounded = true;
+          npc.vx *= Math.exp(-9 * dt);
+          npc.vz *= Math.exp(-9 * dt);
+        }
+        npc.rig.root.position.set(npc.x, npc.y + (npc.koTimer > 0 && npc.grounded ? 0.18 : 0), npc.z);
+        npc.rig.root.rotation.set(npc.koTimer > 0 ? -Math.PI * 0.48 : 0, npc.yaw, 0);
+        if (npc.koTimer > 0) continue;
+      }
 
       // Keep pedestrian crowd clustered seamlessly within ~55m of active player
       const distAnchor = Math.hypot(npc.x - anchorX, npc.z - anchorZ);
@@ -1524,12 +1956,10 @@ export class CityNpcManager {
       npc.wanderTimer -= dt;
       if (npc.wanderTimer <= 0) {
         npc.wanderTimer = 2.5 + ((i * 1.37) % 4.0);
-        // Prefer urban 90-degree sidewalk turns or gentle plaza turns
         const turnStep = i % 2 === 0 ? Math.PI * 0.5 : (Math.random() - 0.5) * 1.6;
         npc.targetYaw = npc.yaw + turnStep;
       }
 
-      // Dodge nearby fast cars or active player vehicles!
       let dodgeX = 0;
       let dodgeZ = 0;
       for (const h of carHazards) {
@@ -1581,11 +2011,12 @@ export class CityNpcManager {
       npc.stridePhase += dt * spd * 2.3;
       animateHumanLimbs(npc.rig, spd, npc.stridePhase, true, 0, isFleeing, dt);
       npc.rig.root.position.set(npc.x, npc.y, npc.z);
-      npc.rig.root.rotation.y = Math.atan2(npc.vx, npc.vz);
+      npc.rig.root.rotation.set(0, Math.atan2(npc.vx, npc.vz), 0);
     }
   }
 
   public dispose() {
+    this.releaseCapture();
     for (const d of this.disposables) d.dispose();
   }
 }

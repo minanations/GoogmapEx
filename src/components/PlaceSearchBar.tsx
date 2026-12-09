@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { useMapsLibrary } from '@vis.gl/react-google-maps';
 import { Loader2, LocateFixed, MapPin, Search, X } from 'lucide-react';
 import { useAutocompleteSuggestions } from '../hooks/useAutocompleteSuggestions';
+import { fetchGeocodeWithFallback } from '../simulation/clientGeoApi';
 import type { WorldLocation } from '../types/world';
 
 interface PlaceSearchBarProps {
@@ -52,11 +53,10 @@ export function PlaceSearchBar({
     const timer = window.setTimeout(() => {
       if (cancelled) return;
       setFallbackLoading(true);
-      void fetch(`/api/maps/geocode?q=${encodeURIComponent(trimmed)}`)
-        .then((r) => (r.ok ? r.json() : { results: [] }))
-        .then((payload: { results?: GeocodeSuggestion[] }) => {
+      void fetchGeocodeWithFallback(trimmed)
+        .then((results) => {
           if (cancelled) return;
-          setFallbackResults(Array.isArray(payload.results) ? payload.results : []);
+          setFallbackResults(results);
         })
         .catch(() => {
           if (!cancelled) setFallbackResults([]);
@@ -163,14 +163,11 @@ export function PlaceSearchBar({
     setSelecting(true);
     setFetchError(null);
     try {
-      // 1. Try server geocoder first (handles both raw "lat, lng" and global place names reliably)
-      const geoResp = await fetch(`/api/maps/geocode?q=${encodeURIComponent(trimmed)}`);
-      if (geoResp.ok) {
-        const geoData = (await geoResp.json()) as { results?: GeocodeSuggestion[] };
-        if (Array.isArray(geoData.results) && geoData.results.length > 0) {
-          jumpToCoordinates(geoData.results[0]);
-          return;
-        }
+      // 1. Try geocoder + Nominatim client fallback (handles both raw "lat, lng" and global place names)
+      const geoResults = await fetchGeocodeWithFallback(trimmed);
+      if (geoResults.length > 0) {
+        jumpToCoordinates(geoResults[0]);
+        return;
       }
 
       // 2. Fallback to Google Places text search if loaded
@@ -275,9 +272,9 @@ export function PlaceSearchBar({
             e.preventDefault();
             void handleGoByName();
           }}
-          className="flex min-w-0 flex-1 items-center gap-2 rounded-xl border border-white/15 bg-[#0d1726] px-3 py-1.5 shadow-lg"
+          className="tomodachi-box-tight flex min-w-0 flex-1 items-center gap-2 px-2.5 py-1"
         >
-          <Search className="h-4 w-4 shrink-0 text-cyan-400" />
+          <Search className="h-4 w-4 shrink-0 text-sky-600" />
           <input
             type="text"
             value={query}
@@ -288,10 +285,10 @@ export function PlaceSearchBar({
               setFetchError(null);
             }}
             placeholder="Enter a location, mountain, street, or lat, lng..."
-            className="min-w-0 flex-1 bg-transparent py-0.5 text-sm text-slate-100 placeholder:text-slate-400 focus:outline-none"
+            className="app-text-main min-w-0 flex-1 bg-transparent py-0.5 text-sm font-medium placeholder:text-[var(--app-muted)] focus:outline-none"
           />
           {(isLoading || selecting || fallbackLoading) && (
-            <Loader2 className="h-4 w-4 shrink-0 animate-spin text-cyan-400" />
+            <Loader2 className="h-4 w-4 shrink-0 animate-spin text-orange-500" />
           )}
           {query && !isLoading && !selecting && !fallbackLoading && (
             <button
@@ -302,7 +299,7 @@ export function PlaceSearchBar({
                 resetSession();
               }}
               aria-label="Clear search"
-              className="rounded p-0.5 text-slate-400 hover:text-white"
+              className="btn-glass-orange-soft rounded-md p-1"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -310,7 +307,7 @@ export function PlaceSearchBar({
           <button
             type="submit"
             disabled={selecting}
-            className="shrink-0 rounded-lg bg-cyan-500 px-3 py-1 text-xs font-semibold text-slate-950 transition-colors hover:bg-cyan-400 disabled:opacity-60"
+            className="btn-glass-orange shrink-0 rounded-lg px-3 py-1 text-xs font-bold disabled:opacity-60"
           >
             Go
           </button>
@@ -321,12 +318,12 @@ export function PlaceSearchBar({
           onClick={handleUseCurrentLocation}
           disabled={locating}
           title="Jump to Current GPS Location"
-          className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl border border-cyan-400/35 bg-cyan-500/15 px-3 py-2 text-xs font-semibold text-cyan-100 transition-colors hover:bg-cyan-500/25 disabled:opacity-60"
+          className="btn-glass-orange inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-2 text-xs font-bold disabled:opacity-60"
         >
           {locating ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin text-cyan-300" />
+            <Loader2 className="h-3.5 w-3.5 animate-spin text-white" />
           ) : (
-            <LocateFixed className="h-3.5 w-3.5 text-cyan-300" />
+            <LocateFixed className="h-3.5 w-3.5 text-white" />
           )}
           <span className="hidden sm:inline">
             {locating ? 'Locating...' : 'My Location'}
@@ -335,15 +332,15 @@ export function PlaceSearchBar({
       </div>
 
       {isOpen && (
-        <div className="absolute left-0 right-0 top-full z-40 mt-2 overflow-hidden rounded-xl border border-white/15 bg-[#091220] shadow-2xl">
+        <div className="tomodachi-box ui-squish-in absolute left-0 right-0 top-full z-40 mt-2 overflow-hidden p-1.5">
           {(fetchError || (error && !showFallbackSuggestions && fallbackResults.length === 0)) && (
-            <div className="flex items-center justify-between border-b border-white/10 bg-rose-950/50 px-3 py-2 text-xs text-rose-200">
+            <div className="mb-1 flex items-center justify-between rounded-lg border border-rose-300 bg-rose-50 px-3 py-2 text-xs font-medium text-rose-700">
               <span>{fetchError || error}</span>
               {error && !fetchError && (
                 <button
                   type="button"
                   onClick={retry}
-                  className="ml-2 rounded bg-rose-500/20 px-2 py-0.5 font-medium text-rose-100 hover:bg-rose-500/30"
+                  className="btn-glass-orange ml-2 rounded-md px-2.5 py-0.5 text-xs font-bold"
                 >
                   Retry
                 </button>
@@ -352,7 +349,7 @@ export function PlaceSearchBar({
           )}
 
           {showPlacesSuggestions ? (
-            <ul className="max-h-60 divide-y divide-white/5 overflow-y-auto">
+            <ul className="max-h-60 divide-y divide-[var(--app-divider)] overflow-y-auto">
               {suggestions.map((s) => {
                 const pred = s.placePrediction;
                 if (!pred) return null;
@@ -361,9 +358,9 @@ export function PlaceSearchBar({
                     <button
                       type="button"
                       onClick={() => void handleSelectSuggestion(s)}
-                      className="flex w-full items-start gap-2.5 px-3 py-2.5 text-left text-sm text-slate-200 transition-colors hover:bg-cyan-500/15"
+                      className="app-text-main flex w-full items-start gap-2.5 rounded-lg px-3 py-2.5 text-left text-sm font-medium transition-colors hover:bg-[var(--app-hover-bg)]"
                     >
-                      <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-cyan-400" />
+                      <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-orange-500" />
                       <span className="line-clamp-2">{pred.text.text}</span>
                     </button>
                   </li>
@@ -371,22 +368,22 @@ export function PlaceSearchBar({
               })}
             </ul>
           ) : showFallbackSuggestions ? (
-            <ul className="max-h-60 divide-y divide-white/5 overflow-y-auto">
+            <ul className="max-h-60 divide-y divide-[var(--app-divider)] overflow-y-auto">
               {fallbackResults.map((item, idx) => (
                 <li key={`${item.lat}-${item.lng}-${idx}`}>
                   <button
                     type="button"
                     onClick={() => jumpToCoordinates(item)}
-                    className="flex w-full items-start justify-between gap-2.5 px-3 py-2.5 text-left text-sm text-slate-200 transition-colors hover:bg-cyan-500/15"
+                    className="app-text-main flex w-full items-start justify-between gap-2.5 rounded-lg px-3 py-2.5 text-left text-sm transition-colors hover:bg-[var(--app-hover-bg)]"
                   >
                     <div className="flex min-w-0 items-start gap-2.5">
-                      <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-cyan-400" />
+                      <MapPin className="mt-0.5 h-4 w-4 shrink-0 text-orange-500" />
                       <div className="min-w-0">
-                        <div className="truncate font-medium">{item.name}</div>
-                        <div className="truncate text-xs text-slate-400">{item.region}</div>
+                        <div className="truncate font-semibold">{item.name}</div>
+                        <div className="app-text-muted truncate text-xs">{item.region}</div>
                       </div>
                     </div>
-                    <span className="font-mono-tabular shrink-0 text-xs text-slate-400">
+                    <span className="font-mono-tabular app-text-muted shrink-0 text-xs">
                       {item.lat.toFixed(2)}, {item.lng.toFixed(2)}
                     </span>
                   </button>
@@ -394,8 +391,8 @@ export function PlaceSearchBar({
               ))}
             </ul>
           ) : (
-            <div className="p-2">
-              <div className="px-2 py-1 text-xs font-medium text-slate-400">
+            <div className="p-1">
+              <div className="px-2 py-1 text-xs font-semibold text-sky-500">
                 Featured Locations &amp; Mountains (or type any location above)
               </div>
               <div className="mt-1 space-y-0.5">
@@ -409,32 +406,32 @@ export function PlaceSearchBar({
                         onSelectLocation(loc);
                         setIsOpen(false);
                       }}
-                      className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left transition-colors ${
+                      className={`app-text-main flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left transition-colors ${
                         isActive
-                          ? 'bg-cyan-500/20 text-cyan-100'
-                          : 'text-slate-200 hover:bg-white/5'
+                          ? 'bg-[var(--app-hover-bg)] font-semibold'
+                          : 'hover:bg-[var(--app-hover-bg)]'
                       }`}
                     >
                       <div className="min-w-0 pr-2">
-                        <div className="truncate text-sm font-medium">
+                        <div className="truncate text-sm font-semibold">
                           {loc.name}
                         </div>
-                        <div className="truncate text-xs text-slate-400">
+                        <div className="app-text-muted truncate text-xs">
                           {loc.region}
                         </div>
                       </div>
-                      <span className="font-mono-tabular shrink-0 text-xs text-slate-400">
+                      <span className="font-mono-tabular app-text-muted shrink-0 text-xs">
                         {loc.lat.toFixed(2)}, {loc.lng.toFixed(2)}
                       </span>
                     </button>
                   );
                 })}
               </div>
-              <div className="mt-2 flex justify-end border-t border-white/10 pt-1.5">
+              <div className="mt-2 flex justify-end border-t border-[var(--app-divider)] pt-2">
                 <button
                   type="button"
                   onClick={() => setIsOpen(false)}
-                  className="px-2 py-1 text-xs text-slate-400 hover:text-white"
+                  className="btn-glass-orange rounded-lg px-3 py-1 text-xs font-bold"
                 >
                   Close
                 </button>

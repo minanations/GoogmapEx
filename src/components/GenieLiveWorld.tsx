@@ -336,7 +336,7 @@ export function GenieLiveWorld({
   }, [status, handlePhaseTransform, handleWellReturn]);
 
   return (
-    <div className="relative flex h-full w-full items-center justify-center bg-slate-950">
+    <div className="app-surface relative flex h-full w-full items-center justify-center">
       <video
         ref={videoRef}
         autoPlay
@@ -345,16 +345,16 @@ export function GenieLiveWorld({
       />
 
       {status !== 'live' && (
-        <div className="mx-auto max-w-lg rounded-2xl border border-white/10 bg-slate-900/90 p-8 text-center shadow-2xl backdrop-blur-xl">
-          <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-cyan-500/15 text-cyan-300">
+        <div className="tomodachi-box mx-auto max-w-lg p-7 text-center">
+          <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-sky-300 bg-sky-500/15 text-sky-500">
             <Waves className="h-7 w-7" />
           </div>
-          <h2 className="font-display text-2xl font-semibold text-white">
+          <h2 className="font-display app-text-main text-2xl font-bold">
             Genie 4 Live World Stream
           </h2>
-          <p className="mt-2 text-sm text-slate-300">
+          <p className="app-text-muted mt-2 text-sm">
             Streams an interactive 720p world seeded directly from{' '}
-            <span className="font-medium text-white">{location.name}</span>{' '}
+            <span className="app-text-main font-bold">{location.name}</span>{' '}
             satellite imagery. Steer with WASD and trigger phase transformers in
             real time.
           </p>
@@ -362,15 +362,15 @@ export function GenieLiveWorld({
           {errorMessage && (
             <div
               role="alert"
-              className="mt-4 flex items-start gap-2.5 rounded-xl border border-rose-500/30 bg-rose-950/60 p-3.5 text-left text-xs text-rose-200"
+              className="mt-4 flex items-start gap-2.5 rounded-xl border border-rose-300 bg-rose-50 p-3.5 text-left text-xs text-rose-800"
             >
-              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-400" />
+              <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
               <div>
-                <div className="font-semibold text-rose-100">
+                <div className="font-bold text-rose-900">
                   Genie 4 Session Unavailable
                 </div>
                 <div className="mt-0.5 leading-relaxed">{errorMessage}</div>
-                <div className="mt-1.5 text-rose-300/90">
+                <div className="mt-1.5 text-rose-700">
                   Genie 4 requires a paid Gemini API key in Settings &gt; Secrets.
                   You can continue playing immediately in the 3D Fluid World or
                   Google Maps 3D modes.
@@ -380,7 +380,7 @@ export function GenieLiveWorld({
           )}
 
           {status === 'ended' && !errorMessage && (
-            <div className="mt-4 rounded-xl border border-white/10 bg-white/5 p-3 text-xs text-slate-300">
+            <div className="app-subpanel app-text-muted mt-4 rounded-xl border p-3 text-xs font-medium">
               Live world session completed (120s limit reached). Start a fresh
               session anytime.
             </div>
@@ -391,7 +391,7 @@ export function GenieLiveWorld({
               type="button"
               disabled={status === 'connecting'}
               onClick={() => void startSession()}
-              className="inline-flex items-center gap-2 rounded-xl bg-cyan-500 px-5 py-2.5 text-sm font-semibold text-slate-950 transition-colors hover:bg-cyan-400 disabled:opacity-60"
+              className="btn-glass-orange inline-flex items-center gap-2 rounded-xl px-5 py-2.5 text-sm font-bold disabled:opacity-60"
             >
               {status === 'connecting' ? (
                 <>
@@ -410,18 +410,18 @@ export function GenieLiveWorld({
       )}
 
       {status === 'live' && (
-        <div className="pointer-events-auto absolute bottom-6 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 rounded-2xl border border-white/15 bg-slate-950/85 px-3 py-2 shadow-2xl backdrop-blur-xl">
-          <span className="font-mono-tabular px-2 text-xs text-cyan-300">
+        <div className="tomodachi-box-tight pointer-events-auto absolute bottom-6 left-1/2 z-30 flex -translate-x-1/2 items-center gap-2 px-3 py-1.5">
+          <span className="font-mono-tabular px-2 text-xs font-bold text-sky-500">
             {remainingSeconds}s
           </span>
-          <span className="h-4 w-px bg-white/15" />
+          <span className="h-4 w-px bg-[var(--app-divider)]" />
           <button
             type="button"
             onClick={() => handlePhaseTransform('water')}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
+            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-bold ${
               activePhase === 'water'
-                ? 'bg-cyan-500 text-slate-950'
-                : 'text-slate-200 hover:bg-white/10'
+                ? 'btn-glass-orange-active'
+                : 'btn-glass-orange-soft'
             }`}
           >
             <Droplets className="h-3.5 w-3.5" />
@@ -430,10 +430,10 @@ export function GenieLiveWorld({
           <button
             type="button"
             onClick={() => handlePhaseTransform('ice')}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
+            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-bold ${
               activePhase === 'ice'
-                ? 'bg-sky-300 text-slate-950'
-                : 'text-slate-200 hover:bg-white/10'
+                ? 'btn-glass-orange-active'
+                : 'btn-glass-orange-soft'
             }`}
           >
             <Snowflake className="h-3.5 w-3.5" />
@@ -442,10 +442,10 @@ export function GenieLiveWorld({
           <button
             type="button"
             onClick={() => handlePhaseTransform('cloud')}
-            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
+            className={`inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-xs font-bold ${
               activePhase === 'cloud'
-                ? 'bg-slate-200 text-slate-950'
-                : 'text-slate-200 hover:bg-white/10'
+                ? 'btn-glass-orange-active'
+                : 'btn-glass-orange-soft'
             }`}
           >
             <Cloud className="h-3.5 w-3.5" />
@@ -454,7 +454,7 @@ export function GenieLiveWorld({
           <button
             type="button"
             onClick={handleWellReturn}
-            className="rounded-lg bg-white/10 px-2.5 py-1.5 text-xs font-medium text-cyan-200 hover:bg-white/20"
+            className="btn-glass-orange rounded-lg px-2.5 py-1.5 text-xs font-bold"
           >
             Well Surge
           </button>
@@ -464,7 +464,7 @@ export function GenieLiveWorld({
               void stopSession();
               setStatus('ended');
             }}
-            className="inline-flex items-center gap-1 rounded-lg bg-rose-500/20 px-2.5 py-1.5 text-xs font-medium text-rose-200 hover:bg-rose-500/30"
+            className="btn-glass-orange inline-flex items-center gap-1 rounded-lg px-2.5 py-1.5 text-xs font-bold"
           >
             <Square className="h-3.5 w-3.5" />
             Stop

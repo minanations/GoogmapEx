@@ -3,6 +3,8 @@ import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI } from '@google/genai';
+import http from 'http';
+import { WebSocketServer, WebSocket } from 'ws';
 
 dotenv.config();
 
@@ -1161,8 +1163,59 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`HydroFlow 3D server listening on http://0.0.0.0:${PORT}`);
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ server });
+  const rooms = new Map<string, Set<WebSocket>>();
+
+  wss.on('connection', (ws) => {
+    let currentRoom = '';
+    let clientId = '';
+
+    ws.on('message', (message) => {
+      try {
+        const data = JSON.parse(message.toString());
+        const room = data.room || 'default';
+        currentRoom = room;
+        clientId = data.id;
+
+        if (!rooms.has(room)) {
+          rooms.set(room, new Set());
+        }
+        rooms.get(room)?.add(ws);
+
+        const roomClients = rooms.get(room);
+        if (roomClients) {
+          for (const client of roomClients) {
+            if (client !== ws && client.readyState === WebSocket.OPEN) {
+              client.send(message.toString());
+            }
+          }
+        }
+      } catch {
+        // ignore
+      }
+    });
+
+    ws.on('close', () => {
+      if (currentRoom && rooms.has(currentRoom)) {
+        const roomClients = rooms.get(currentRoom);
+        if (roomClients) {
+          roomClients.delete(ws);
+          for (const client of roomClients) {
+            if (client.readyState === WebSocket.OPEN) {
+              client.send(JSON.stringify({ type: 'leave', room: currentRoom, id: clientId }));
+            }
+          }
+          if (roomClients.size === 0) {
+            rooms.delete(currentRoom);
+          }
+        }
+      }
+    });
+  });
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`Map Explorer server listening on http://0.0.0.0:${PORT}`);
   });
 }
 

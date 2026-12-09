@@ -77,7 +77,7 @@ export function GoogleMapsMinimap({
   );
 
   return (
-    <div className="relative h-52 w-72 overflow-hidden rounded-xl border border-white/15 bg-[#091220] shadow-2xl">
+    <div className="tomodachi-box-tight relative h-52 w-72 overflow-hidden">
       <GoogleMap
         id="hydro-minimap"
         mapId="DEMO_MAP_ID"
@@ -134,24 +134,22 @@ export function GoogleMapsMinimap({
           onClick={() =>
             setMapTypeId((t) => (t === 'satellite' ? 'roadmap' : 'satellite'))
           }
-          className="rounded-md border border-white/10 bg-[#091220]/90 px-2 py-0.5 text-[11px] font-medium text-slate-200 hover:text-cyan-300"
+          className="btn-glass-orange-soft rounded-md px-2 py-0.5 text-[11px] font-bold"
         >
           {mapTypeId === 'satellite' ? 'Satellite' : 'Map'}
         </button>
         <button
           type="button"
           onClick={() => setFollowPlayer((f) => !f)}
-          className={`rounded-md border border-white/10 px-2 py-0.5 text-[11px] font-medium transition-colors ${
-            followPlayer
-              ? 'bg-cyan-500 text-slate-950'
-              : 'bg-[#091220]/90 text-slate-200 hover:text-cyan-300'
+          className={`rounded-md px-2 py-0.5 text-[11px] font-bold ${
+            followPlayer ? 'btn-glass-orange-active' : 'btn-glass-orange-soft'
           }`}
         >
           {followPlayer ? 'Following' : 'Free Pan'}
         </button>
       </div>
 
-      <div className="pointer-events-none absolute right-2 top-2 z-10 rounded-md border border-white/10 bg-[#091220]/90 px-1.5 py-0.5 text-[10px] font-medium text-cyan-200">
+      <div className="app-subpanel pointer-events-none absolute right-2 top-2 z-10 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold shadow-sm">
         Click anywhere on Earth
       </div>
     </div>

@@ -5,165 +5,124 @@ import {
   type TerrainHeightSampler,
 } from './sphFluid';
 
-const GRID_SEG = 42;
-const GRID_VERTS = (GRID_SEG + 1) * (GRID_SEG + 1);
-
-const _dropPos = new THREE.Vector3();
-const _dropVel = new THREE.Vector3();
-const _dropUp = new THREE.Vector3(0, 1, 0);
-const _dropQuat = new THREE.Quaternion();
-const _dropScale = new THREE.Vector3();
-const _dropMat = new THREE.Matrix4();
-
-function smoothstep(edge0: number, edge1: number, x: number): number {
-  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
-  return t * t * (3 - 2 * t);
-}
+const _pos = new THREE.Vector3();
+const _vel = new THREE.Vector3();
+const _up = new THREE.Vector3(0, 1, 0);
+const _quat = new THREE.Quaternion();
+const _scale = new THREE.Vector3();
+const _mat = new THREE.Matrix4();
+const _slopeNormal = new THREE.Vector3();
 
 /**
- * Terrain-conforming Gaussian-metaball liquid surface + velocity-stretched airborne droplets
- * + trembling pressurized compression orb. Replaces coarse voxel MarchingCubes so water
- * flows smoothly over hills, roads, and curbs without stair-stepping or polygon popping.
+ * Unbreakable Dual-Layer Cohesive 3D Water Renderer:
+ * 1) Terrain-hugging overlapping specular liquid lobes (always sits cleanly above slopes
+ *    without cutting under terrain triangles or clipping on hills).
+ * 2) Velocity-stretched airborne splash teardrops & shimmering meniscus foam crests.
+ * 3) Translucent ripple sheen pool disc + pressurized vortex compression orb.
  */
 export class SmoothWaterRenderer {
   public readonly group = new THREE.Group();
 
-  private readonly surfaceGeo: THREE.BufferGeometry;
-  private readonly surfaceMat: THREE.MeshPhysicalMaterial;
-  private readonly surfaceMesh: THREE.Mesh;
+  private readonly lobeGeo: THREE.SphereGeometry;
+  private readonly lobeMat: THREE.MeshPhysicalMaterial;
+  private readonly lobeInstances: THREE.InstancedMesh;
 
-  private readonly posAttr: THREE.BufferAttribute;
-  private readonly alphaAttr: THREE.BufferAttribute;
-  private readonly foamAttr: THREE.BufferAttribute;
-  private readonly densityField = new Float32Array(GRID_VERTS);
+  private readonly foamGeo: THREE.SphereGeometry;
+  private readonly foamMat: THREE.MeshBasicMaterial;
+  private readonly foamInstances: THREE.InstancedMesh;
 
-  private readonly dropletGeo: THREE.SphereGeometry;
-  private readonly dropletMat: THREE.MeshPhysicalMaterial;
-  private readonly dropletInstances: THREE.InstancedMesh;
+  private readonly poolDiscGeo: THREE.CircleGeometry;
+  private readonly poolDiscMat: THREE.MeshStandardMaterial;
+  private readonly poolDiscMesh: THREE.Mesh;
 
   private readonly orbGeo: THREE.SphereGeometry;
   private readonly orbMat: THREE.MeshPhysicalMaterial;
   private readonly orbMesh: THREE.Mesh;
 
-  private smoothHalfSpan = 0.85;
   private smoothCx = 0;
   private smoothCz = 0;
-  private initializedCenter = false;
+  private smoothSpread = 0.55;
+  private initialized = false;
 
   constructor(isSoftwareGl: boolean) {
-    // 1. Build 42x42 dynamic terrain-hugging liquid surface mesh
-    const plane = new THREE.PlaneGeometry(1, 1, GRID_SEG, GRID_SEG);
-    plane.rotateX(-Math.PI / 2);
-    this.surfaceGeo = plane;
-
-    this.posAttr = this.surfaceGeo.attributes.position as THREE.BufferAttribute;
-    const alphas = new Float32Array(GRID_VERTS);
-    const foams = new Float32Array(GRID_VERTS);
-    this.alphaAttr = new THREE.BufferAttribute(alphas, 1);
-    this.foamAttr = new THREE.BufferAttribute(foams, 1);
-    this.surfaceGeo.setAttribute('aWaterAlpha', this.alphaAttr);
-    this.surfaceGeo.setAttribute('aWaterFoam', this.foamAttr);
-
-    this.surfaceMat = new THREE.MeshPhysicalMaterial({
+    // 1. Overlapping glossy water lobes (conform strictly to terrain slope & stretch with velocity)
+    this.lobeGeo = new THREE.SphereGeometry(0.185, isSoftwareGl ? 10 : 14, isSoftwareGl ? 8 : 10);
+    this.lobeMat = new THREE.MeshPhysicalMaterial({
       color: '#0ea5e9',
       emissive: '#0284c7',
-      emissiveIntensity: 0.24,
-      roughness: 0.04,
-      metalness: 0.06,
+      emissiveIntensity: 0.28,
+      roughness: 0.05,
+      metalness: 0.12,
       clearcoat: 1.0,
       clearcoatRoughness: 0.03,
       ior: 1.333,
-      reflectivity: 0.98,
-      envMapIntensity: 2.35,
+      envMapIntensity: 2.15,
       transparent: true,
-      opacity: 0.92,
-      depthWrite: true,
+      opacity: 0.88,
+    });
+    this.lobeInstances = new THREE.InstancedMesh(
+      this.lobeGeo,
+      this.lobeMat,
+      SPH_PARTICLE_COUNT,
+    );
+    this.lobeInstances.frustumCulled = false;
+    this.lobeInstances.castShadow = !isSoftwareGl;
+    this.lobeInstances.receiveShadow = !isSoftwareGl;
+    this.lobeInstances.renderOrder = 3;
+    this.group.add(this.lobeInstances);
+
+    // 2. White-cyan meniscus foam & specular crest droplets
+    this.foamGeo = new THREE.SphereGeometry(0.068, 8, 6);
+    this.foamMat = new THREE.MeshBasicMaterial({
+      color: '#e0f7ff',
+      transparent: true,
+      opacity: 0.72,
+      depthWrite: false,
+    });
+    this.foamInstances = new THREE.InstancedMesh(
+      this.foamGeo,
+      this.foamMat,
+      SPH_PARTICLE_COUNT,
+    );
+    this.foamInstances.frustumCulled = false;
+    this.foamInstances.renderOrder = 4;
+    this.group.add(this.foamInstances);
+
+    // 3. Soft reflective interior puddle sheen disc aligned to terrain normal
+    this.poolDiscGeo = new THREE.CircleGeometry(1, 24);
+    this.poolDiscGeo.rotateX(-Math.PI / 2);
+    this.poolDiscMat = new THREE.MeshStandardMaterial({
+      color: '#0284c7',
+      emissive: '#0369a1',
+      emissiveIntensity: 0.35,
+      roughness: 0.04,
+      metalness: 0.25,
+      envMapIntensity: 2.0,
+      transparent: true,
+      opacity: 0.42,
+      depthWrite: false,
       polygonOffset: true,
       polygonOffsetFactor: -4,
       polygonOffsetUnits: -4,
     });
+    this.poolDiscMesh = new THREE.Mesh(this.poolDiscGeo, this.poolDiscMat);
+    this.poolDiscMesh.renderOrder = 2;
+    this.group.add(this.poolDiscMesh);
 
-    this.surfaceMat.onBeforeCompile = (shader) => {
-      shader.vertexShader = shader.vertexShader
-        .replace(
-          '#include <common>',
-          `#include <common>
-           attribute float aWaterAlpha;
-           attribute float aWaterFoam;
-           varying float vWaterAlpha;
-           varying float vWaterFoam;`,
-        )
-        .replace(
-          '#include <begin_vertex>',
-          `#include <begin_vertex>
-           vWaterAlpha = aWaterAlpha;
-           vWaterFoam = aWaterFoam;`,
-        );
-
-      shader.fragmentShader = shader.fragmentShader
-        .replace(
-          '#include <common>',
-          `#include <common>
-           varying float vWaterAlpha;
-           varying float vWaterFoam;`,
-        )
-        .replace(
-          '#include <color_fragment>',
-          `#include <color_fragment>
-           if (vWaterAlpha < 0.02) discard;
-           vec3 deepAqua = vec3(0.02, 0.56, 0.88);
-           vec3 shallowCyan = vec3(0.26, 0.88, 0.98);
-           vec3 meniscusRim = vec3(0.76, 0.97, 1.0);
-           diffuseColor.rgb = mix(deepAqua, shallowCyan, clamp(vWaterFoam * 1.15, 0.0, 1.0));
-           diffuseColor.rgb = mix(diffuseColor.rgb, meniscusRim, smoothstep(0.58, 0.95, vWaterFoam) * 0.52);
-           diffuseColor.a *= vWaterAlpha;`,
-        );
-    };
-
-    this.surfaceMesh = new THREE.Mesh(this.surfaceGeo, this.surfaceMat);
-    this.surfaceMesh.frustumCulled = false;
-    this.surfaceMesh.receiveShadow = !isSoftwareGl;
-    this.surfaceMesh.renderOrder = 3;
-    this.group.add(this.surfaceMesh);
-
-    // 2. Airborne velocity-stretched splash droplets
-    this.dropletGeo = new THREE.SphereGeometry(0.044, 12, 10);
-    this.dropletMat = new THREE.MeshPhysicalMaterial({
-      color: '#38bdf8',
-      emissive: '#0284c7',
-      emissiveIntensity: 0.32,
-      roughness: 0.04,
-      metalness: 0.05,
-      clearcoat: 1.0,
-      clearcoatRoughness: 0.03,
-      ior: 1.333,
-      envMapIntensity: 2.35,
-      transparent: true,
-      opacity: 0.9,
-    });
-    this.dropletInstances = new THREE.InstancedMesh(
-      this.dropletGeo,
-      this.dropletMat,
-      SPH_PARTICLE_COUNT,
-    );
-    this.dropletInstances.frustumCulled = false;
-    this.dropletInstances.castShadow = !isSoftwareGl;
-    this.group.add(this.dropletInstances);
-
-    // 3. Smooth 3D Pressurized Compression Orb (Hold Left-Click)
-    this.orbGeo = new THREE.SphereGeometry(0.22, 24, 18);
+    // 4. Pressurized compression orb (Hold Left-Click / F)
+    this.orbGeo = new THREE.SphereGeometry(0.26, 20, 16);
     this.orbMat = new THREE.MeshPhysicalMaterial({
       color: '#67e8f9',
       emissive: '#0ea5e9',
       emissiveIntensity: 0.55,
       roughness: 0.04,
-      metalness: 0.08,
+      metalness: 0.1,
       clearcoat: 1.0,
       clearcoatRoughness: 0.02,
       ior: 1.333,
-      envMapIntensity: 2.5,
+      envMapIntensity: 2.4,
       transparent: true,
-      opacity: 0.93,
+      opacity: 0.92,
     });
     this.orbMesh = new THREE.Mesh(this.orbGeo, this.orbMat);
     this.orbMesh.visible = false;
@@ -179,44 +138,25 @@ export class SmoothWaterRenderer {
   ): void {
     const summary = sph.summary;
 
-    if (!this.initializedCenter) {
+    if (!this.initialized) {
       this.smoothCx = summary.cx;
       this.smoothCz = summary.cz;
-      this.initializedCenter = true;
+      this.smoothSpread = summary.spreadMeters;
+      this.initialized = true;
     } else {
-      const followAlpha = 1 - Math.exp(-18 * dt);
-      this.smoothCx = THREE.MathUtils.lerp(this.smoothCx, summary.cx, followAlpha);
-      this.smoothCz = THREE.MathUtils.lerp(this.smoothCz, summary.cz, followAlpha);
+      const follow = 1 - Math.exp(-16 * dt);
+      this.smoothCx = THREE.MathUtils.lerp(this.smoothCx, summary.cx, follow);
+      this.smoothCz = THREE.MathUtils.lerp(this.smoothCz, summary.cz, follow);
+      this.smoothSpread = THREE.MathUtils.lerp(
+        this.smoothSpread,
+        Math.max(0.32, summary.spreadMeters),
+        follow,
+      );
     }
 
-    const targetHalfSpan = THREE.MathUtils.clamp(
-      summary.maxRadiusMeters + 0.42,
-      0.78,
-      2.85,
-    );
-    this.smoothHalfSpan = THREE.MathUtils.lerp(
-      this.smoothHalfSpan,
-      targetHalfSpan,
-      1 - Math.exp(-9 * dt),
-    );
+    const compShrink = 1 - sph.compressionCharge * 0.52;
+    let foamCount = 0;
 
-    const cx = this.smoothCx;
-    const cz = this.smoothCz;
-    const span = this.smoothHalfSpan * 2;
-    const startX = cx - this.smoothHalfSpan;
-    const startZ = cz - this.smoothHalfSpan;
-    const step = span / GRID_SEG;
-
-    // Kernel radius scales slightly so a puddle keeps an unbroken, glossy liquid pool
-    const kernelR = THREE.MathUtils.lerp(0.27, 0.22, sph.compressionCharge);
-    const kernelR2 = kernelR * kernelR;
-    const isoLow = 1.15;
-    const isoFull = 2.65;
-
-    this.densityField.fill(0);
-
-    // Deposit Gaussian/quartic kernels onto the local surface grid (fast bounding box per particle)
-    let splashCount = 0;
     for (let i = 0; i < sph.count; i++) {
       const ppx = sph.px[i];
       const ppy = sph.py[i];
@@ -225,115 +165,106 @@ export class SmoothWaterRenderer {
       const pvy = sph.vy[i];
       const pvz = sph.vz[i];
 
-      const gyP = getTerrainHeight(ppx, ppz);
-      const heightAbove = ppy - gyP;
-
-      // Grounded & near-ground particles feed the terrain-hugging continuous water sheet
-      const sheetWeight = 1 - smoothstep(0.14, 0.42, heightAbove);
-      if (sheetWeight > 0.02) {
-        const minC = Math.max(0, Math.floor((ppx - kernelR - startX) / step));
-        const maxC = Math.min(GRID_SEG, Math.ceil((ppx + kernelR - startX) / step));
-        const minR = Math.max(0, Math.floor((ppz - kernelR - startZ) / step));
-        const maxR = Math.min(GRID_SEG, Math.ceil((ppz + kernelR - startZ) / step));
-
-        for (let r = minR; r <= maxR; r++) {
-          const wz = startZ + r * step;
-          const dz = wz - ppz;
-          const dz2 = dz * dz;
-          const rowOff = r * (GRID_SEG + 1);
-          for (let c = minC; c <= maxC; c++) {
-            const wx = startX + c * step;
-            const dx = wx - ppx;
-            const d2 = dx * dx + dz2;
-            if (d2 < kernelR2) {
-              const q = 1 - d2 / kernelR2;
-              this.densityField[rowOff + c] += q * q * sheetWeight;
-            }
-          }
-        }
-      }
-
-      // Airborne droplets (splashes, jumps, explosions) render as velocity-stretched teardrops
+      const gy = getTerrainHeight(ppx, ppz);
+      const heightAbove = ppy - gy;
+      const horizSpeed = Math.hypot(pvx, pvz);
       const speed3D = Math.hypot(pvx, pvy, pvz);
-      const isAirborne = heightAbove > 0.14 || (sph.grounded[i] === 0 && speed3D > 2.2);
-      const outsideWindow =
-        Math.abs(ppx - cx) > this.smoothHalfSpan - 0.1 ||
-        Math.abs(ppz - cz) > this.smoothHalfSpan - 0.1;
+      const waveBob =
+        Math.sin(ppx * 4.5 + elapsedSec * 5.2 + i * 0.25) *
+        Math.cos(ppz * 4.2 - elapsedSec * 4.6) *
+        0.018;
 
-      if ((isAirborne || outsideWindow) && splashCount < SPH_PARTICLE_COUNT) {
-        _dropPos.set(ppx, Math.max(gyP + 0.03, ppy), ppz);
-        if (speed3D > 0.6) {
-          _dropVel.set(pvx / speed3D, pvy / speed3D, pvz / speed3D);
-          _dropQuat.setFromUnitVectors(_dropUp, _dropVel);
-          const stretch = Math.min(2.3, 1.0 + speed3D * 0.14);
-          const squash = 1 / Math.sqrt(stretch);
-          _dropScale.set(squash, stretch, squash);
+      if (heightAbove > 0.16) {
+        // Airborne teardrop stretched along 3D velocity vector
+        _pos.set(ppx, ppy, ppz);
+        if (speed3D > 0.4) {
+          _vel.set(pvx / speed3D, pvy / speed3D, pvz / speed3D);
+          _quat.setFromUnitVectors(_up, _vel);
+          const stretch = Math.min(2.1, 0.85 + speed3D * 0.12);
+          const squash = 0.52 / Math.sqrt(stretch);
+          _scale.set(squash, stretch * 0.55, squash);
         } else {
-          _dropQuat.identity();
-          _dropScale.set(1, 1, 1);
+          _quat.identity();
+          _scale.set(0.45, 0.45, 0.45);
         }
-        _dropMat.compose(_dropPos, _dropQuat, _dropScale);
-        this.dropletInstances.setMatrixAt(splashCount++, _dropMat);
+      } else {
+        // Grounded flowing liquid lobe tilted flush to local terrain slope!
+        const eps = 0.25;
+        const hx = getTerrainHeight(ppx - eps, ppz) - getTerrainHeight(ppx + eps, ppz);
+        const hz = getTerrainHeight(ppx, ppz - eps) - getTerrainHeight(ppx, ppz + eps);
+        _slopeNormal.set(hx, 2 * eps, hz).normalize();
+        _quat.setFromUnitVectors(_up, _slopeNormal);
+
+        if (horizSpeed > 0.5) {
+          // Rotate forward stretch around slope normal
+          const flowYaw = Math.atan2(pvx, pvz);
+          const stretch = Math.min(1.85, 1.0 + horizSpeed * 0.085);
+          _vel.set(Math.sin(flowYaw), 0, Math.cos(flowYaw));
+          // Stretch pancake along motion
+          _scale.set(
+            (1.18 / Math.sqrt(stretch)) * compShrink,
+            (0.38 + waveBob * 1.4) * compShrink,
+            1.18 * stretch * compShrink,
+          );
+        } else {
+          _scale.set(
+            (1.22 + waveBob) * compShrink,
+            (0.36 + waveBob * 1.5) * compShrink,
+            (1.22 - waveBob) * compShrink,
+          );
+        }
+        _pos.set(ppx, Math.max(gy + 0.065, ppy + 0.025) + waveBob * 0.45, ppz);
+      }
+
+      _mat.compose(_pos, _quat, _scale);
+      this.lobeInstances.setMatrixAt(i, _mat);
+
+      // Add bright foam crests on leading splashes, fast streams, or half of droplets
+      if ((heightAbove > 0.16 || horizSpeed > 1.8 || i % 3 === 0) && foamCount < SPH_PARTICLE_COUNT) {
+        _pos.y += 0.055;
+        const fSize = Math.min(1.3, 0.55 + horizSpeed * 0.08 + (heightAbove > 0.16 ? 0.35 : 0));
+        _scale.set(fSize, fSize * 0.6, fSize);
+        _mat.compose(_pos, _quat, _scale);
+        this.foamInstances.setMatrixAt(foamCount++, _mat);
       }
     }
 
-    // Displace vertices strictly over exact local terrain elevation
-    for (let r = 0; r <= GRID_SEG; r++) {
-      const wz = startZ + r * step;
-      const rowOff = r * (GRID_SEG + 1);
-      for (let c = 0; c <= GRID_SEG; c++) {
-        const idx = rowOff + c;
-        const wx = startX + c * step;
-        const d = this.densityField[idx];
-        const gy = getTerrainHeight(wx, wz);
-
-        if (d <= isoLow * 0.58) {
-          this.posAttr.setXYZ(idx, wx, gy - 0.16, wz);
-          this.alphaAttr.setX(idx, 0);
-          this.foamAttr.setX(idx, 1);
-        } else {
-          const alpha = smoothstep(isoLow * 0.65, isoLow * 1.28, d);
-          const depthT = THREE.MathUtils.clamp((d - isoLow) / (isoFull * 3.0), 0, 1);
-          const ripple =
-            Math.sin(wx * 13.0 + elapsedSec * 5.2) *
-            Math.cos(wz * 12.5 - elapsedSec * 4.6) *
-            (0.006 + Math.min(0.012, summary.speed * 0.0022)) *
-            alpha;
-          const bulge =
-            (0.064 + depthT * (0.095 + sph.compressionCharge * 0.08)) * alpha + ripple;
-          this.posAttr.setXYZ(idx, wx, gy + bulge, wz);
-          this.alphaAttr.setX(idx, alpha * 0.9);
-          this.foamAttr.setX(idx, 1 - depthT);
-        }
-      }
+    this.lobeInstances.instanceMatrix.needsUpdate = true;
+    this.foamInstances.count = foamCount;
+    this.foamInstances.visible = foamCount > 0;
+    if (foamCount > 0) {
+      this.foamInstances.instanceMatrix.needsUpdate = true;
     }
 
-    this.posAttr.needsUpdate = true;
-    this.alphaAttr.needsUpdate = true;
-    this.foamAttr.needsUpdate = true;
-    this.surfaceGeo.computeVertexNormals();
+    // Terrain-hugging center sheen disc
+    const gyC = getTerrainHeight(this.smoothCx, this.smoothCz);
+    const epsC = 0.45;
+    _slopeNormal
+      .set(
+        getTerrainHeight(this.smoothCx - epsC, this.smoothCz) -
+          getTerrainHeight(this.smoothCx + epsC, this.smoothCz),
+        2 * epsC,
+        getTerrainHeight(this.smoothCx, this.smoothCz - epsC) -
+          getTerrainHeight(this.smoothCx, this.smoothCz + epsC),
+      )
+      .normalize();
+    this.poolDiscMesh.position.set(this.smoothCx, gyC + 0.045, this.smoothCz);
+    this.poolDiscMesh.quaternion.setFromUnitVectors(_up, _slopeNormal);
+    const poolRadius = Math.max(0.45, this.smoothSpread * 1.15) * compShrink;
+    this.poolDiscMesh.scale.set(poolRadius, 1, poolRadius);
+    this.poolDiscMat.opacity = summary.groundedRatio * 0.45 * (1 - sph.compressionCharge * 0.7);
+    this.poolDiscMesh.visible = summary.groundedRatio > 0.15;
 
-    this.surfaceMat.emissiveIntensity =
-      0.24 + Math.min(0.24, summary.speed * 0.024) + sph.compressionCharge * 0.7;
+    this.lobeMat.emissiveIntensity =
+      0.26 + Math.min(0.28, summary.speed * 0.025) + sph.compressionCharge * 0.65;
 
-    this.dropletInstances.visible = splashCount > 0;
-    this.dropletInstances.count = splashCount;
-    if (splashCount > 0) {
-      this.dropletInstances.instanceMatrix.needsUpdate = true;
-    }
-
-    // Smooth trembling pressurized core orb during 10s hold-click compression
+    // Trembling pressurized compression orb
     if (sph.compressionCharge > 0.04) {
-      const gyCenter = getTerrainHeight(summary.cx, summary.cz);
       const c = sph.compressionCharge;
       this.orbMesh.visible = true;
-      this.orbMesh.position.set(
-        summary.cx,
-        gyCenter + 0.16 + c * 0.18,
-        summary.cz,
-      );
+      this.orbMesh.position.set(summary.cx, gyC + 0.22 + c * 0.2, summary.cz);
       const pulse = 1 + Math.sin(elapsedSec * (14 + c * 22)) * (0.04 + c * 0.07);
-      const orbScale = THREE.MathUtils.lerp(0.35, 1.42, Math.sqrt(c)) * pulse;
+      const orbScale = THREE.MathUtils.lerp(0.4, 1.55, Math.sqrt(c)) * pulse;
       this.orbMesh.scale.set(orbScale, orbScale * (0.86 + c * 0.14), orbScale);
       this.orbMat.emissiveIntensity = 0.45 + c * 1.4;
       this.orbMat.color.set(c > 0.72 ? '#e0f2fe' : '#38bdf8');
@@ -343,10 +274,12 @@ export class SmoothWaterRenderer {
   }
 
   public dispose(): void {
-    this.surfaceGeo.dispose();
-    this.surfaceMat.dispose();
-    this.dropletGeo.dispose();
-    this.dropletMat.dispose();
+    this.lobeGeo.dispose();
+    this.lobeMat.dispose();
+    this.foamGeo.dispose();
+    this.foamMat.dispose();
+    this.poolDiscGeo.dispose();
+    this.poolDiscMat.dispose();
     this.orbGeo.dispose();
     this.orbMat.dispose();
   }

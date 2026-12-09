@@ -1,12 +1,19 @@
 export type HydroPhase = 'water' | 'ice' | 'cloud';
 
 export type PlayableCharacterId =
-  | 'water'
   | 'human'
+  | 'mario'
+  | 'water'
   | 'cartoon'
   | 'platformer'
   | 'pikmin'
+  | 'pizza'
+  | 'knight'
+  | 'plane'
   | 'mystery';
+
+export type AppStageMode = 'title' | 'void' | 'world';
+export type WorldEnvironmentMode = 'city' | 'custom_world';
 
 export interface CharacterRingItem {
   id: PlayableCharacterId;
@@ -19,6 +26,24 @@ export interface CharacterRingItem {
 
 export const CHARACTER_RING_ITEMS: CharacterRingItem[] = [
   {
+    id: 'human',
+    name: 'Street Runner',
+    subtitle: 'Fists · Stamina · Cars',
+    accentHex: '#f59e0b',
+    controlsHint: 'WASD move · Shift sprint · G / Click punch NPCs · Steep hills scramble/climb · F car',
+    specialFeature:
+      'Realistic stamina runner with melee punches that knock out NPCs, steep slope all-4s climbing & drivable 3D cars',
+  },
+  {
+    id: 'mario',
+    name: 'Mario',
+    subtitle: 'Odyssey + Capture',
+    accentHex: '#ef4444',
+    controlsHint: 'Space Triple Jump/Wall Kick · C Crouch/Pound · G Dive · E/Click Cappy Capture · R Spin · Q Uncapture',
+    specialFeature:
+      'Full Super Mario Odyssey moveset: Triple Jump, Long Jump, Backflip, Dive, Ground Pound Jump, Cap Bounce & NPC Capture',
+  },
+  {
     id: 'water',
     name: 'Eddy',
     subtitle: 'Water · Ice · Cloud',
@@ -28,46 +53,63 @@ export const CHARACTER_RING_ITEMS: CharacterRingItem[] = [
       'Shapeshift freely between cohesive SPH liquid water, a slippery solid ice block, and a rain/lightning storm cloud',
   },
   {
-    id: 'human',
-    name: 'Street Runner',
-    subtitle: 'Human + Cars (GTA)',
-    accentHex: '#f59e0b',
-    controlsHint: 'WASD walk · Hold Shift build sprint (uses stamina) · Steep hills drop to all-4s/climb · F car',
-    specialFeature:
-      'Realistic stamina runner that accelerates smoothly, scrambles on all-4s or climbs steep slopes, & drives 3D cars',
-  },
-  {
     id: 'cartoon',
     name: 'Toon Dash',
     subtitle: '2D Cel Cartoon',
     accentHex: '#fb7185',
-    controlsHint: 'WASD move · Hold Shift wind-up peel-out · Run off cliffs · Space boing · F mallet slam',
+    controlsHint: 'WASD move · Hold Shift wind-up peel-out · Run off cliffs · Space boing · F mallet slam NPCs',
     specialFeature:
-      'Hand-inked cel-shaded toon with figure-8 wheel peel-out, cliff-edge air run, jump-slam mallet & squash-stretch',
+      'Hand-inked cel-shaded toon with figure-8 wheel peel-out, cliff-edge air run, mallet smash against NPCs & squash-stretch',
   },
   {
     id: 'platformer',
     name: 'Nova',
-    subtitle: 'Terrain Platformer',
+    subtitle: 'Infinite Platformer',
     accentHex: '#a855f7',
-    controlsHint: 'WASD run · Space double-jump · G generate level · Shift air dash',
-    specialFeature: 'Generate a terrain-confined 3D obstacle course with bounce pads, coins & summit flag',
+    controlsHint: 'WASD run · Space double-jump · Shift air dash · G reset infinite course',
+    specialFeature: 'Animated acrobatic runner generating endless terrain-hugging 3D platforms, bounce pads & coins forever',
   },
   {
     id: 'pikmin',
-    name: 'Capt. Sprout',
+    name: 'Capt. Olimar',
     subtitle: 'Pikmin Squad',
     accentHex: '#84cc16',
-    controlsHint: 'WASD lead · Left-Click/Space throw Pikmin · E/Right-Click whistle rally',
-    specialFeature: 'Command Red/Yellow/Blue sprouts to haul Pellets to Onions, defeat creatures & recover Ship Parts',
+    controlsHint: 'WASD lead · Left-Click/Space throw Pikmin at pellets, bugs & NPCs · E whistle rally',
+    specialFeature: 'Command Red/Yellow/Blue sprouts to hurt NPCs & bugs, haul Pellets to flying Onions & recover Ship Parts',
+  },
+  {
+    id: 'pizza',
+    name: 'Peppino',
+    subtitle: 'Mach Run & Climb',
+    accentHex: '#f97316',
+    controlsHint: 'Shift Mach 1-4 · G Grab/Throw NPC · Hold C Super Jump/Slide · R Uppercut · F Air Dive/Body Slam · E Taunt',
+    specialFeature: 'Authentic Pizza Tower Mach 1-4 run, segmented whirl legs, turnaround drift, wall climb, dive, grab & super jump',
+  },
+  {
+    id: 'knight',
+    name: 'Sir Hop',
+    subtitle: 'Tile Scramble (CC)',
+    accentHex: '#dc2626',
+    controlsHint: 'Press the random W/A/S/D or Arrow key shown on each tile to hop there · Space shield bash',
+    specialFeature:
+      'Castle Crashers–style tile hopper where each neighbor tile assigns a randomized WASD/Arrow key per step while dodging Barbarians',
+  },
+  {
+    id: 'plane',
+    name: 'Sky Ace',
+    subtitle: 'Aerodynamic Flight',
+    accentHex: '#0ea5e9',
+    controlsHint: 'W/S Throttle · A/D Bank & Turn · Space Pull Up/Takeoff · C/F Nose Down · Shift Afterburner · G Barrel Roll',
+    specialFeature:
+      'Real 3D aerodynamic prop plane with runway taxi, rotation takeoff, banked turns, lift/stall physics, retracting gear & barrel rolls',
   },
   {
     id: 'mystery',
     name: 'Holo Bot',
     subtitle: 'Custom 3D Model',
     accentHex: '#38bdf8',
-    controlsHint: 'WASD move · Shift sprint · Space jump/boost · Drag & drop .glb/.gltf/.obj/.fbx anytime',
-    specialFeature: 'Upload or drop any .glb, .gltf, .obj, or .fbx 3D model to walk, sprint & animate in the city',
+    controlsHint: 'WASD move · Shift sprint · Space jump/boost · Drag & drop .glb/.gltf/.obj/.fbx/.dae/.stl/.ply/.zip',
+    specialFeature: 'Upload or drop .glb, .gltf, .obj+.mtl, .fbx, .dae, .stl, .ply or .zip models with textures & shaders',
   },
 ];
 
@@ -102,6 +144,13 @@ export interface WorldNode {
 export const CAMERA_ZOOM_MIN = 1.4; // close-up 1:1 puddle macro view
 export const CAMERA_ZOOM_MAX = 36.0; // overhead tactical view
 
+export interface TileScrambleCompass {
+  upKey: 'W' | 'A' | 'S' | 'D';
+  downKey: 'W' | 'A' | 'S' | 'D';
+  leftKey: 'W' | 'A' | 'S' | 'D';
+  rightKey: 'W' | 'A' | 'S' | 'D';
+}
+
 export interface PlayerTelemetry {
   x: number;
   y: number;
@@ -129,15 +178,36 @@ export interface PlayerTelemetry {
   humanPosture?: string;
   cartoonState?: string;
   npcCount?: number;
+  npcKnockouts?: number;
   pikminCount?: number;
   pikminCarried?: number;
   shipPartsCollected?: number;
   totalShipParts?: number;
   platformCoins?: number;
   platformTotalCoins?: number;
+  platformStreak?: number;
   platformLevelActive?: boolean;
   platformGoalReached?: boolean;
+  pizzaMachTier?: number;
+  pizzaWallClimbing?: boolean;
+  pizzaDrifting?: boolean;
+  knightTilesHopped?: number;
+  knightCombo?: number;
+  knightCoins?: number;
+  knightCompass?: TileScrambleCompass;
+  marioJumpCombo?: number;
+  marioCapturedNpc?: boolean;
+  marioCappyOut?: boolean;
+  planeAirspeed?: number;
+  planeThrottle?: number;
+  planeAltitudeAgl?: number;
+  planePitchDeg?: number;
+  planeRollDeg?: number;
+  planeGrounded?: boolean;
+  planeStalling?: boolean;
+  dayNightHours?: number;
   customModelName?: string | null;
+  customWorldName?: string | null;
 }
 
 export const RANDOM_CITY_SPAWNS: WorldLocation[] = [
